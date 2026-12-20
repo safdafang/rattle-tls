@@ -1,0 +1,517 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Line-oriented differential test oracle for rattle-tls over stdin/stdout. Every argument and
+//! answer is hex, `-` stands for no bytes, and one client and one server session stay alive
+//! between commands, so that a driver can bridge them to a real TCP peer.
+
+use std::io::{self, BufRead, Write};
+use std::string::String;
+use std::vec::Vec;
+
+use crypto_mlkem::keygen_internal;
+use rattle_tls::{handshake, keyschedule, record, session};
+use session::{ClientEntropy, ClientSession, Event, ServerEntropy, ServerSession, TlsError};
+
+#[partial]
+fn hex_val(b: u8) -> u8 {
+    if b >= b'0' && b <= b'9' {
+        b - b'0'
+    } else if b >= b'a' && b <= b'f' {
+        b - b'a' + 10
+    } else {
+        0
+    }
+}
+
+#[partial]
+fn decode_hex(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let len = s.len();
+    let mut i: usize = 0;
+    while i < len && len - i >= 2 {
+        out.push((hex_val(s[i]) << 4) | hex_val(s[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+#[partial]
+fn encode_hex(bytes: &[u8]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out = String::new();
+    if bytes.len() == 0 {
+        out.push('-');
+    }
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        out.push(digits[((b >> 4) & 0x0f) as usize] as char);
+        out.push(digits[(b & 0x0f) as usize] as char);
+        i += 1;
+    }
+    out
+}
+
+#[partial]
+fn split_fields(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut fields = Vec::new();
+    let mut field = Vec::new();
+    let mut i: usize = 0;
+    while i < line.len() {
+        let c = line[i];
+        if c == b' ' || c == b'\n' || c == b'\r' {
+            if field.len() > 0 {
+                fields.push(field);
+                field = Vec::new();
+            }
+        } else {
+            field.push(c);
+        }
+        i += 1;
+    }
+    if field.len() > 0 {
+        fields.push(field);
+    }
+    fields
+}
+
+/// The bytes of argument `i`, or none if it is missing.
+#[partial]
+fn arg(fields: &Vec<Vec<u8>>, i: usize) -> Vec<u8> {
+    if i < fields.len() { decode_hex(fields[i].as_slice()) } else { Vec::new() }
+}
+
+#[partial]
+fn arg_flag(fields: &Vec<Vec<u8>>, i: usize) -> bool {
+    i < fields.len() && fields[i].as_slice() == b"1"
+}
+
+#[partial]
+fn arg_u64(fields: &Vec<Vec<u8>>, i: usize) -> u64 {
+    let mut acc: u64 = 0;
+    if i < fields.len() {
+        let s = fields[i].as_slice();
+        let mut k: usize = 0;
+        while k < s.len() {
+            if s[k] >= b'0' && s[k] <= b'9' {
+                acc = acc.wrapping_mul(10).wrapping_add((s[k] - b'0') as u64);
+            }
+            k += 1;
+        }
+    }
+    acc
+}
+
+/// Fills an array from an argument, and leaves what is missing at zero.
+#[partial]
+fn fill(out: &mut [u8], data: &[u8]) {
+    let mut i: usize = 0;
+    while i < out.len() && i < data.len() {
+        out[i] = data[i];
+        i += 1;
+    }
+}
+
+#[partial]
+fn arg_32(fields: &Vec<Vec<u8>>, i: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    fill(&mut out, arg(fields, i).as_slice());
+    out
+}
+
+fn record_error_name(e: record::RecordError) -> &'static str {
+    match e {
+        record::RecordError::InvalidContentType => "InvalidContentType",
+        record::RecordError::InvalidVersion => "InvalidVersion",
+        record::RecordError::InvalidLength => "InvalidLength",
+        record::RecordError::RecordOverflow => "RecordOverflow",
+        record::RecordError::BadRecordMac => "BadRecordMac",
+        record::RecordError::SequenceExhausted => "SequenceExhausted",
+        record::RecordError::NoKeys => "NoKeys",
+        record::RecordError::OutputTooSmall => "OutputTooSmall",
+    }
+}
+
+fn error_name(e: TlsError) -> &'static str {
+    match e {
+        TlsError::UnexpectedMessage => "UnexpectedMessage",
+        TlsError::BadRecordMac => "BadRecordMac",
+        TlsError::RecordOverflow => "RecordOverflow",
+        TlsError::HandshakeFailure => "HandshakeFailure",
+        TlsError::BadCertificate => "BadCertificate",
+        TlsError::UnsupportedCertificate => "UnsupportedCertificate",
+        TlsError::CertificateExpired => "CertificateExpired",
+        TlsError::IllegalParameter => "IllegalParameter",
+        TlsError::UnknownCa => "UnknownCa",
+        TlsError::DecodeError => "DecodeError",
+        TlsError::DecryptError => "DecryptError",
+        TlsError::ProtocolVersion => "ProtocolVersion",
+        TlsError::InternalError => "InternalError",
+        TlsError::MissingExtension => "MissingExtension",
+        TlsError::UnsupportedExtension => "UnsupportedExtension",
+        TlsError::PeerAlert => "PeerAlert",
+        TlsError::Closed => "Closed",
+        TlsError::WrongState => "WrongState",
+        TlsError::OutputTooSmall => "OutputTooSmall",
+    }
+}
+
+#[partial]
+fn is_zero(bytes: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    out.push(' ');
+    out.push_str(encode_hex(bytes).as_str());
+}
+
+#[partial]
+fn failed(e: TlsError) -> String {
+    let mut out = String::from("ERR ");
+    out.push_str(error_name(e));
+    out
+}
+
+/// Stateless commands for the key schedule, the records and the codec.
+#[partial]
+fn stateless(cmd: &[u8], f: &Vec<Vec<u8>>) -> Option<String> {
+    let mut out = String::from("OK");
+    if cmd == b"LABEL" {
+        let label = arg(f, 2);
+        let context = arg(f, 3);
+        let n = arg_u64(f, 4);
+        let mut buf = [0u8; 256];
+        if label.len() > 12 || context.len() > 32 || n > 256 {
+            return Some(String::from("ERR"));
+        }
+        keyschedule::hkdf_expand_label(&arg_32(f, 1), label.as_slice(), context.as_slice(), &mut buf[0..n as usize]);
+        push_hex(&mut out, &buf[0..n as usize]);
+    } else if cmd == b"SCHEDULE" {
+        let shared = arg(f, 1);
+        let hello = arg_32(f, 2);
+        let finished = arg_32(f, 3);
+        let early = keyschedule::early_secret();
+        let hs = keyschedule::handshake_secret(&early, shared.as_slice());
+        let master = keyschedule::master_secret(&hs);
+        let secrets = [
+            keyschedule::client_handshake_traffic_secret(&hs, &hello),
+            keyschedule::server_handshake_traffic_secret(&hs, &hello),
+            keyschedule::client_application_traffic_secret_0(&master, &finished),
+            keyschedule::server_application_traffic_secret_0(&master, &finished),
+        ];
+        push_hex(&mut out, &early);
+        push_hex(&mut out, &hs);
+        push_hex(&mut out, &master);
+        let mut i: usize = 0;
+        while i < 4 {
+            let mut secret = secrets[i];
+            let keys = keyschedule::traffic_keys(&secret);
+            push_hex(&mut out, &secret);
+            push_hex(&mut out, &keys.key);
+            push_hex(&mut out, &keys.iv);
+            push_hex(&mut out, &keyschedule::finished_key(&secret));
+            push_hex(&mut out, &keyschedule::verify_data(&secret, &finished));
+            keyschedule::update_traffic_secret(&mut secret);
+            push_hex(&mut out, &secret);
+            i += 1;
+        }
+    } else if cmd == b"TRANSCRIPT" {
+        // The snapshot after every chunk.
+        let mut t = keyschedule::Transcript::new();
+        let mut i: usize = 1;
+        while i < f.len() {
+            t.update(arg(f, i).as_slice());
+            push_hex(&mut out, &t.snapshot());
+            i += 1;
+        }
+    } else if cmd == b"SEAL" {
+        let mut iv = [0u8; 12];
+        fill(&mut iv, arg(f, 2).as_slice());
+        let mut tx = record::RecordProtection::new(&arg_32(f, 1), &iv);
+        tx.seq = arg_u64(f, 3);
+        let mut wire = [0u8; 16700];
+        match tx.protect((arg_u64(f, 4) % 256) as u8, arg(f, 5).as_slice(), &mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => {
+                out = String::from("ERR ");
+                out.push_str(record_error_name(e));
+            }
+        }
+    } else if cmd == b"OPEN" {
+        let mut iv = [0u8; 12];
+        fill(&mut iv, arg(f, 2).as_slice());
+        let mut rx = record::RecordProtection::new(&arg_32(f, 1), &iv);
+        rx.seq = arg_u64(f, 3);
+        let mut plain = [0xa5u8; 16700];
+        match rx.unprotect(arg(f, 4).as_slice(), &mut plain) {
+            Ok((kind, n)) => {
+                push_hex(&mut out, &[kind]);
+                push_hex(&mut out, &plain[0..n]);
+            }
+            Err(e) => {
+                out = String::from("ERR ");
+                out.push_str(record_error_name(e));
+                out.push_str(if is_zero(&plain) { " zeroed" } else { " leaked" });
+            }
+        }
+    } else if cmd == b"KEYGEN" {
+        let mut ek = [0u8; 1184];
+        let mut dk = [0u8; 2400];
+        keygen_internal(&arg_32(f, 1), &arg_32(f, 2), &mut ek, &mut dk);
+        push_hex(&mut out, &ek);
+        push_hex(&mut out, &dk);
+    } else if cmd == b"RESPOND" {
+        let share = arg(f, 1);
+        let secret = arg_32(f, 2);
+        let mut reply = [0u8; 1120];
+        if share.len() != 1216 {
+            return Some(String::from("ERR"));
+        }
+        match handshake::hybrid_respond(share.as_slice(), &secret, &arg_32(f, 3), &arg_32(f, 4), &mut reply) {
+            Ok(s) => {
+                push_hex(&mut out, &reply);
+                push_hex(&mut out, &s.bytes[0..s.len]);
+            }
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"AGREE" {
+        let share = arg(f, 1);
+        let mut dk = [0u8; 2400];
+        fill(&mut dk, arg(f, 3).as_slice());
+        if share.len() != 1120 {
+            return Some(String::from("ERR"));
+        }
+        match handshake::hybrid_finish(share.as_slice(), &arg_32(f, 2), &dk) {
+            Ok(s) => push_hex(&mut out, &s.bytes[0..s.len]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"CLIENT_HELLO" {
+        match handshake::parse_client_hello(arg(f, 1).as_slice()) {
+            Ok(_) => {}
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"SERVER_HELLO" {
+        match handshake::parse_server_hello(arg(f, 1).as_slice(), &arg_32(f, 2), arg_flag(f, 3), arg_flag(f, 4)) {
+            Ok(_) => {}
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"ENCRYPTED_EXTENSIONS" {
+        match handshake::parse_encrypted_extensions(arg(f, 1).as_slice()) {
+            Ok(_) => {}
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"CERTIFICATE" {
+        match handshake::parse_certificate_message(arg(f, 1).as_slice()) {
+            Ok(c) => {
+                out.push(' ');
+                out.push((b'0' + c.count as u8 % 10) as char);
+            }
+            Err(e) => out = failed(e),
+        }
+    } else {
+        return None;
+    }
+    Some(out)
+}
+
+/// Appends the phase and the alert that waits to be sent.
+#[partial]
+fn push_status(out: &mut String, phase: u8, alert: &[u8]) {
+    out.push(' ');
+    out.push((b'0' + phase % 10) as char);
+    push_hex(out, alert);
+}
+
+#[partial]
+fn client_command(cmd: &[u8], f: &Vec<Vec<u8>>, c: &mut ClientSession) -> Option<String> {
+    let mut out = String::from("OK");
+    let mut wire = [0u8; 16700];
+    if cmd == b"C_HELLO" {
+        match c.write_client_hello(&mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"C_READ" {
+        match c.read_handshake_record(arg(f, 1).as_slice(), arg(f, 2).as_slice(), arg_u64(f, 3), &mut wire) {
+            Ok(()) => {}
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"C_FINISHED" {
+        match c.write_client_finished(&mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"C_ENCRYPT" {
+        match c.encrypt_app_data(arg(f, 1).as_slice(), &mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"C_DECRYPT" {
+        wire = [0xa5u8; 16700];
+        match c.decrypt_app_data(arg(f, 1).as_slice(), &mut wire) {
+            Ok(r) => push_event(&mut out, r, &wire),
+            Err(e) => {
+                out = failed(e);
+                out.push_str(if is_zero(&wire) { " zeroed" } else { " leaked" });
+            }
+        }
+    } else if cmd == b"C_KEY_UPDATE" {
+        match c.write_key_update(arg_flag(f, 1), &mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"C_CLOSE" {
+        c.close();
+    } else {
+        return None;
+    }
+    let mut alert = [0u8; 24];
+    let n = match c.take_alert(&mut alert) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    push_status(&mut out, c.phase(), &alert[0..n]);
+    Some(out)
+}
+
+#[partial]
+fn push_event(out: &mut String, r: session::Received, plain: &[u8]) {
+    match r.event {
+        Event::Data => out.push_str(" data"),
+        Event::Control => out.push_str(" control"),
+        Event::Closed => out.push_str(" closed"),
+    }
+    if r.len <= plain.len() {
+        push_hex(out, &plain[0..r.len]);
+    }
+}
+
+#[partial]
+fn server_command(cmd: &[u8], f: &Vec<Vec<u8>>, s: &mut ServerSession) -> Option<String> {
+    let mut out = String::from("OK");
+    let mut wire = [0u8; 18000];
+    if cmd == b"S_READ" {
+        match s.read_handshake_record(arg(f, 1).as_slice(), &mut wire) {
+            Ok(()) => {
+                let mut name = [0u8; 255];
+                let n = s.server_name(&mut name);
+                push_hex(&mut out, &name[0..n]);
+            }
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"S_FLIGHT" {
+        let entropy = ServerEntropy { random: arg_32(f, 4), x25519_secret: arg_32(f, 5), mlkem_seed: arg_32(f, 6) };
+        match s.write_server_flight(arg(f, 1).as_slice(), arg(f, 2).as_slice(), &arg_32(f, 3), &entropy, &mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"S_ENCRYPT" {
+        match s.encrypt_app_data(arg(f, 1).as_slice(), &mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"S_DECRYPT" {
+        wire = [0xa5u8; 18000];
+        match s.decrypt_app_data(arg(f, 1).as_slice(), &mut wire) {
+            Ok(r) => push_event(&mut out, r, &wire),
+            Err(e) => {
+                out = failed(e);
+                out.push_str(if is_zero(&wire) { " zeroed" } else { " leaked" });
+            }
+        }
+    } else if cmd == b"S_KEY_UPDATE" {
+        match s.write_key_update(arg_flag(f, 1), &mut wire) {
+            Ok(n) => push_hex(&mut out, &wire[0..n]),
+            Err(e) => out = failed(e),
+        }
+    } else if cmd == b"S_CLOSE" {
+        s.close();
+    } else {
+        return None;
+    }
+    let mut alert = [0u8; 24];
+    let n = match s.take_alert(&mut alert) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    push_status(&mut out, s.phase(), &alert[0..n]);
+    Some(out)
+}
+
+/// `C_NEW host hybrid x25519 random session_id x25519_secret mlkem_d mlkem_z`
+#[partial]
+fn new_client(f: &Vec<Vec<u8>>) -> Result<ClientSession, TlsError> {
+    let entropy = ClientEntropy {
+        random: arg_32(f, 4),
+        session_id: arg_32(f, 5),
+        x25519_secret: arg_32(f, 6),
+        mlkem_d: arg_32(f, 7),
+        mlkem_z: arg_32(f, 8),
+    };
+    ClientSession::new(arg(f, 1).as_slice(), arg_flag(f, 2), arg_flag(f, 3), &entropy)
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    let mut line = String::new();
+    let mut client: Option<ClientSession> = None;
+    let mut server = ServerSession::new(true, true);
+
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(n) => {
+                if n == 0 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+        let fields = split_fields(line.as_bytes());
+        if fields.len() == 0 {
+            continue;
+        }
+        let cmd = fields[0].as_slice();
+        let mut answer = stateless(cmd, &fields);
+        if cmd == b"C_NEW" {
+            answer = Some(match new_client(&fields) {
+                Ok(c) => {
+                    client = Some(c);
+                    String::from("OK")
+                }
+                Err(e) => failed(e),
+            });
+        } else if cmd == b"S_NEW" {
+            server = ServerSession::new(arg_flag(&fields, 1), arg_flag(&fields, 2));
+            answer = Some(String::from("OK"));
+        }
+        if answer.is_none() {
+            answer = server_command(cmd, &fields, &mut server);
+        }
+        if answer.is_none() {
+            if let Some(c) = &mut client {
+                answer = client_command(cmd, &fields, c);
+            }
+        }
+        let _ = match answer {
+            Some(text) => writeln!(output, "{}", text),
+            None => writeln!(output, "ERR UnknownCommand"),
+        };
+        let _ = output.flush();
+    }
+}

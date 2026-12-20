@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_binary(
+    name = "tls_oracle",
+    o3 = True,
+    proofs = ["proofs/Lib.antt"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//mlkem:crypto_mlkem",
+        "//:rattle_tls",
+    ],
+)
