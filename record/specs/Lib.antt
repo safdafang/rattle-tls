@@ -1,0 +1,402 @@
+-- Formal specifications and theorems for the RFC 8446 Section 5 record layer.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.crypto_aead.specs use IsXorStream, aead_round_trip
+pub from Rattle.crypto_ct.specs use AllZero, BytesEq
+from native.Bits use bit_xor_cancel_left
+from native.Decide use dec_lt
+from native.List use
+    drop, drop-append, drop-drop, drop-eq-get_or-cons, drop-length, drop-take, drop_left,
+    drop_of_length-le, elements, ext_get_or, get_or,
+    get_or-append, get_or-append_right, get_or-drop, get_or-replicate, length, length-append, length-drop,
+    length-replicate, length-take, lengths, replicate, take, take-append-drop, take-append_of_le, take-length, take-take,
+    take_left
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub MAX_PLAINTEXT_LEN : ℕ
+MAX_PLAINTEXT_LEN = 16384
+
+abbrev pub MAX_CIPHERTEXT_LEN : ℕ
+MAX_CIPHERTEXT_LEN = 16640
+
+abbrev pub MAX_SEQ : ℕ
+MAX_SEQ = 18446744073709551615
+
+-- Byte `k` (counted from the least significant) of a 64-bit counter.
+abbrev pub byte_at : ℕ → ℕ → ℕ
+byte_at n k = n / 2 ^ (8 * k) % 256
+
+-- RFC 8446 Section 5.3: the 12-byte IV XORed with the left-padded big-endian sequence number.
+abbrev pub xor_nonce : List ℕ → ℕ → List ℕ
+xor_nonce iv seq = [
+  get_or iv 0 0, get_or iv 1 0, get_or iv 2 0, get_or iv 3 0,
+  bit_xor (get_or iv 4 0) (byte_at seq 7), bit_xor (get_or iv 5 0) (byte_at seq 6),
+  bit_xor (get_or iv 6 0) (byte_at seq 5), bit_xor (get_or iv 7 0) (byte_at seq 4),
+  bit_xor (get_or iv 8 0) (byte_at seq 3), bit_xor (get_or iv 9 0) (byte_at seq 2),
+  bit_xor (get_or iv 10 0) (byte_at seq 1), bit_xor (get_or iv 11 0) (byte_at seq 0)
+]
+
+xor_right_injective : (a b c : ℕ) → bit_xor a b ≡ bit_xor a c → b ≡ c
+xor_right_injective a b c h =
+    sym (bit_xor_cancel_left a b) ∙ ap (bit_xor a) h ∙ bit_xor_cancel_left a c
+
+-- A 64-bit counter is determined by its eight bytes.
+bytes_determine : (a b : ℕ) → a ≤ MAX_SEQ → b ≤ MAX_SEQ
+    → byte_at a 0 ≡ byte_at b 0 → byte_at a 1 ≡ byte_at b 1
+    → byte_at a 2 ≡ byte_at b 2 → byte_at a 3 ≡ byte_at b 3
+    → byte_at a 4 ≡ byte_at b 4 → byte_at a 5 ≡ byte_at b 5
+    → byte_at a 6 ≡ byte_at b 6 → byte_at a 7 ≡ byte_at b 7
+    → a ≡ b
+bytes_determine a b ha hb h0 h1 h2 h3 h4 h5 h6 h7 = omega
+
+-- NonceInjectivity: under one IV, equal nonces come from equal sequence numbers.
+pub nonce_injective : (iv : List ℕ) (a b : ℕ) → a ≤ MAX_SEQ → b ≤ MAX_SEQ
+    → xor_nonce iv a ≡ xor_nonce iv b
+    → a ≡ b
+nonce_injective iv a b ha hb h =
+    let at : (k : ℕ) → get_or (xor_nonce iv a) k 0 ≡ get_or (xor_nonce iv b) k 0 =
+        λ k. ap (λ xs. get_or xs k 0) h in
+    bytes_determine a b ha hb
+        (xor_right_injective (get_or iv 11 0) (byte_at a 0) (byte_at b 0) (at 11))
+        (xor_right_injective (get_or iv 10 0) (byte_at a 1) (byte_at b 1) (at 10))
+        (xor_right_injective (get_or iv 9 0) (byte_at a 2) (byte_at b 2) (at 9))
+        (xor_right_injective (get_or iv 8 0) (byte_at a 3) (byte_at b 3) (at 8))
+        (xor_right_injective (get_or iv 7 0) (byte_at a 4) (byte_at b 4) (at 7))
+        (xor_right_injective (get_or iv 6 0) (byte_at a 5) (byte_at b 5) (at 6))
+        (xor_right_injective (get_or iv 5 0) (byte_at a 6) (byte_at b 6) (at 5))
+        (xor_right_injective (get_or iv 4 0) (byte_at a 7) (byte_at b 7) (at 4))
+
+-- Distinct sequence numbers never share a nonce.
+pub nonce_never_reused : (iv : List ℕ) (a b : ℕ) → a ≤ MAX_SEQ → b ≤ MAX_SEQ
+    → ¬ (a ≡ b)
+    → ¬ (xor_nonce iv a ≡ xor_nonce iv b)
+nonce_never_reused iv a b ha hb ne same = ne (nonce_injective iv a b ha hb same)
+
+-- The five header bytes: content type, version, fragment length.
+abbrev pub header_bytes : ℕ → ℕ → ℕ → List ℕ
+header_bytes ctype version len = [ ctype, version / 256, version % 256, len / 256, len % 256 ]
+
+abbrev pub header_type : List ℕ → ℕ
+header_type b = get_or b 0 0
+
+abbrev pub header_version : List ℕ → ℕ
+header_version b = get_or b 1 0 * 256 + get_or b 2 0
+
+abbrev pub header_length : List ℕ → ℕ
+header_length b = get_or b 3 0 * 256 + get_or b 4 0
+
+-- Decoding an encoded header returns its three fields.
+pub header_round_trip : (ctype version len : ℕ)
+    → (header_type (header_bytes ctype version len) ≡ ctype)
+        × (header_version (header_bytes ctype version len) ≡ version)
+        × (header_length (header_bytes ctype version len) ≡ len)
+header_round_trip ctype version len = (refl, omega, omega)
+
+-- What a received header has to satisfy before any of its body is read.
+abbrev pub ValidHeader : ℕ → ℕ → ℕ → Type 0
+ValidHeader ctype version len =
+    (20 ≤ ctype) × (ctype ≤ 23) × (len ≤ MAX_CIPHERTEXT_LEN)
+    × ((version ≡ 769) ⊎ (version ≡ 771))
+    × (¬ (ctype ≡ 23) → (1 ≤ len) × (len ≤ MAX_PLAINTEXT_LEN))
+
+-- TLSInnerPlaintext: the content, its real type, and zero padding.
+abbrev pub inner_plaintext : List ℕ → ℕ → ℕ → List ℕ
+inner_plaintext content ctype pad = content ++ (ctype ∷ replicate pad 0)
+
+-- `dst` with `src` written at `off`.
+abbrev pub spliced : List ℕ → ℕ → List ℕ → List ℕ
+spliced dst off src = take off dst ++ (src ++ drop (off + length src) dst)
+
+-- The part of `xs` from `off` that is `len` long.
+abbrev pub window : List ℕ → ℕ → ℕ → List ℕ
+window xs off len = take len (drop off xs)
+
+-- Writing through a borrow of `dst[off..end]` splices the new part in.
+pub splice_from_borrow : (dst src : List ℕ) (off end_pos : ℕ)
+    → end_pos ≡ off + length src
+    → (take off (take end_pos dst) ++ src) ++ drop end_pos dst ≡ spliced dst off src
+splice_from_borrow dst src off end_pos h =
+    let cut : take off (take end_pos dst) ≡ take off dst =
+        take-take off end_pos dst ∙ ap (λ n. take n dst) omega in
+    append_assoc (take off (take end_pos dst)) src (drop end_pos dst)
+    ∙ ap (λ xs. xs ++ (src ++ drop end_pos dst)) cut
+    ∙ ap (λ n. take off dst ++ (src ++ drop n dst)) h
+
+pub take_front : (front back : List ℕ) (n : ℕ) → n ≡ length front → take n (front ++ back) ≡ front
+take_front front back n h = ap (λ m. take m (front ++ back)) h ∙ take_left front back
+
+pub drop_front : (front back : List ℕ) (n : ℕ) → n ≡ length front → drop n (front ++ back) ≡ back
+drop_front front back n h = ap (λ m. drop m (front ++ back)) h ∙ drop_left front back
+
+pub drop_past : (front back : List ℕ) (n m : ℕ) → n ≡ length front + m
+    → drop n (front ++ back) ≡ drop m back
+drop_past front back n m h =
+    ap (λ k. drop k (front ++ back)) h
+    ∙ sym (drop-drop m (length front) (front ++ back))
+    ∙ ap (drop m) (drop_left front back)
+
+-- Writing right after a known prefix keeps the prefix.
+pub splice_after : (front back src : List ℕ) (n : ℕ) → n ≡ length front
+    → spliced (front ++ back) n src ≡ front ++ (src ++ drop (length src) back)
+splice_after front back src n h =
+    ap (λ xs. xs ++ (src ++ drop (n + length src) (front ++ back))) (take_front front back n h)
+    ∙ ap (λ xs. front ++ (src ++ xs))
+        (drop_past front back (n + length src) (length src) (ap (λ k. k + length src) h))
+
+pub window_middle : (front middle back : List ℕ) (n len : ℕ)
+    → n ≡ length front → len ≡ length middle
+    → window (front ++ (middle ++ back)) n len ≡ middle
+window_middle front middle back n len hn hl =
+    ap (take len) (drop_front front (middle ++ back) n hn) ∙ take_front middle back len hl
+
+pub between_is_window : (xs : List ℕ) (off end_pos len : ℕ) → end_pos ≡ off + len
+    → drop off (take end_pos xs) ≡ window xs off len
+between_is_window xs off end_pos len h =
+    drop-take off end_pos xs ∙ ap (λ n. take n (drop off xs)) omega
+
+-- Writing the four parts one after another produces their concatenation.
+pub four_parts : (dst one two three four : List ℕ) (a b c total : ℕ)
+    → a ≡ length one → b ≡ a + length two → c ≡ b + length three → total ≡ c + length four
+    → take total (spliced (spliced (spliced (spliced dst 0 one) a two) b three) c four)
+        ≡ one ++ (two ++ (three ++ four))
+four_parts dst one two three four a b c total ha hb hc ht =
+    let r1 = drop (length one) dst in
+    let r2 = drop (length two) r1 in
+    let r3 = drop (length three) r2 in
+    let r4 = drop (length four) r3 in
+    let s1 : spliced dst 0 one ≡ one ++ r1 = splice_after [] dst one 0 refl in
+    let s2 : spliced (one ++ r1) a two ≡ (one ++ two) ++ r2 =
+        splice_after one r1 two a ha ∙ sym (append_assoc one two r2) in
+    let s3 : spliced ((one ++ two) ++ r2) b three ≡ ((one ++ two) ++ three) ++ r3 =
+        splice_after (one ++ two) r2 three b (omega (length-append one two))
+        ∙ sym (append_assoc (one ++ two) three r3) in
+    let s4 : spliced (((one ++ two) ++ three) ++ r3) c four ≡ (((one ++ two) ++ three) ++ four) ++ r4 =
+        splice_after ((one ++ two) ++ three) r3 four c
+            (omega (length-append one two, length-append (one ++ two) three))
+        ∙ sym (append_assoc ((one ++ two) ++ three) four r4) in
+    let all = ap (λ x. spliced (spliced (spliced x a two) b three) c four) s1
+        ∙ ap (λ x. spliced (spliced x b three) c four) s2
+        ∙ ap (λ x. spliced x c four) s3 ∙ s4 in
+    ap (take total) all
+    ∙ take_front (((one ++ two) ++ three) ++ four) r4 total
+        (omega (length-append one two, length-append (one ++ two) three,
+            length-append ((one ++ two) ++ three) four))
+    ∙ append_assoc (one ++ two) three four
+    ∙ append_assoc one two (three ++ four)
+
+-- The same for two parts that fill the whole buffer.
+pub two_parts : (dst one two : List ℕ) (a : ℕ) → a ≡ length one → length dst ≡ a + length two
+    → spliced (spliced dst 0 one) a two ≡ one ++ two
+two_parts dst one two a ha hd =
+    let r1 = drop (length one) dst in
+    let rest : drop (length two) r1 ≡ [] =
+        drop_of_length-le r1 (omega (length-drop (length one) dst, hd, ha)) in
+    let whole : two ++ [] ≡ two =
+        ap (λ x. x ++ []) (sym (take-length two))
+        ∙ ap (λ x. take (length two) two ++ x) (sym (drop-length two))
+        ∙ take-append-drop (length two) two in
+    ap (λ x. spliced x a two) (splice_after [] dst one 0 refl)
+    ∙ splice_after one r1 two a ha
+    ∙ ap (λ x. one ++ (two ++ x)) rest
+    ∙ ap (λ x. one ++ x) whole
+
+-- Replacing the middle part through a borrow keeps both sides.
+pub replace_middle : (front middle back new : List ℕ) (n end_pos : ℕ)
+    → n ≡ length front → end_pos ≡ length front + length middle → length new ≡ length middle
+    → (take n (take end_pos (front ++ (middle ++ back))) ++ new) ++ drop end_pos (front ++ (middle ++ back))
+        ≡ front ++ (new ++ back)
+replace_middle front middle back new n end_pos hn he hl =
+    splice_from_borrow (front ++ (middle ++ back)) new n end_pos omega
+    ∙ splice_after front (middle ++ back) new n hn
+    ∙ ap (λ xs. front ++ (new ++ xs)) (drop_front middle back (length new) hl)
+
+-- What `protect` places before it seals: the header, then the content with its type.
+pub placed_layout : (dst header content : List ℕ) (ctype n : ℕ)
+    → n ≡ length content → length header ≡ 5
+    → (back : List ℕ)
+        × (spliced (spliced (spliced dst 0 header) 5 content) (5 + n) [ ctype ]
+            ≡ header ++ ((content ++ [ ctype ]) ++ back))
+placed_layout dst header content ctype n hn hh =
+    let back1 = drop (length header) dst in
+    let back2 = drop (length content) back1 in
+    let back3 = drop 1 back2 in
+    let one : spliced dst 0 header ≡ header ++ back1 = splice_after [] dst header 0 refl in
+    let two : spliced (header ++ back1) 5 content ≡ header ++ (content ++ back2) =
+        splice_after header back1 content 5 (sym hh) in
+    let three : spliced (header ++ (content ++ back2)) (5 + n) [ ctype ]
+        ≡ header ++ ((content ++ [ ctype ]) ++ back3) =
+        ap (λ xs. spliced xs (5 + n) [ ctype ]) (sym (append_assoc header content back2))
+        ∙ splice_after (header ++ content) back2 [ ctype ] (5 + n) (omega (length-append header content))
+        ∙ append_assoc header content ([ ctype ] ++ back3)
+        ∙ ap (λ xs. header ++ xs) (sym (append_assoc content [ ctype ] back3)) in
+    ( back3
+    , ap (λ xs. spliced (spliced xs 5 content) (5 + n) [ ctype ]) one
+        ∙ ap (λ xs. spliced xs (5 + n) [ ctype ]) two
+        ∙ three
+    )
+
+-- Sealing the middle in place and appending a tag leaves header and sealed bytes where a reader looks.
+pub sealed_layout : (placed header inner back sealed tag : List ℕ) (end_pos : ℕ)
+    → placed ≡ header ++ (inner ++ back)
+    → length header ≡ 5 → length sealed ≡ length inner → end_pos ≡ 5 + length inner
+    → let out = spliced ((take 5 (take end_pos placed) ++ sealed) ++ drop end_pos placed) end_pos tag in
+      (take 5 out ≡ header) × (window out 5 (length inner) ≡ sealed)
+sealed_layout placed header inner back sealed tag end_pos hp hh hs he =
+    let rest = drop (length tag) back in
+    let borrowed : (take 5 (take end_pos placed) ++ sealed) ++ drop end_pos placed ≡ (header ++ sealed) ++ back =
+        ap (λ p. (take 5 (take end_pos p) ++ sealed) ++ drop end_pos p) hp
+        ∙ replace_middle header inner back sealed 5 end_pos (sym hh) omega hs
+        ∙ sym (append_assoc header sealed back) in
+    let final : spliced ((take 5 (take end_pos placed) ++ sealed) ++ drop end_pos placed) end_pos tag
+        ≡ header ++ (sealed ++ (tag ++ rest)) =
+        ap (λ xs. spliced xs end_pos tag) borrowed
+        ∙ splice_after (header ++ sealed) back tag end_pos (omega (length-append header sealed))
+        ∙ append_assoc header sealed (tag ++ rest) in
+    ( ap (take 5) final ∙ take_front header (sealed ++ (tag ++ rest)) 5 (sym hh)
+    , ap (λ xs. window xs 5 (length inner)) final
+        ∙ window_middle header sealed (tag ++ rest) 5 (length inner) (sym hh) (sym hs)
+    )
+
+pub sealed_window : (placed header inner back : List ℕ)
+    → placed ≡ header ++ (inner ++ back) → length header ≡ 5
+    → window placed 5 (length inner) ≡ inner
+sealed_window placed header inner back hp hh =
+    ap (λ p. window p 5 (length inner)) hp ∙ window_middle header inner back 5 (length inner) (sym hh) refl
+
+pub placed_first : (dst src : List ℕ) (m : ℕ) → m ≡ length src → take m (spliced dst 0 src) ≡ src
+placed_first dst src m h =
+    let start : 0 + length src ≡ length src = omega in
+    ap (λ n. take m (src ++ drop n dst)) start ∙ take_front src (drop (length src) dst) m h
+
+pub zeros_replicate : (xs : List ℕ) (n : ℕ) → length xs ≡ n
+    → ((i : ℕ) → i < length xs → get_or xs i 0 ≡ 0)
+    → xs ≡ replicate n 0
+zeros_replicate xs n hl hz =
+    ext_get_or 0 xs (replicate n 0) (hl ∙ sym (length-replicate n 0))
+        (λ i hi. hz i hi ∙ sym (get_or-replicate 0 0 n (omega only (hi, hl))))
+
+-- Bytes whose last non-zero one is at `at` are an inner plaintext of `at` content bytes.
+pub inner_shape : (xs : List ℕ) (at pad : ℕ)
+    → length xs ≡ at + 1 + pad
+    → ((k : ℕ) → at < k → k < length xs → get_or xs k 0 ≡ 0)
+    → xs ≡ inner_plaintext (take at xs) (get_or xs at 0) pad
+inner_shape xs at pad hl hz =
+    let rest = drop (suc at) xs in
+    let rest_len : length rest ≡ pad = length-drop (suc at) xs ∙ omega in
+    let rest_zero : rest ≡ replicate pad 0 =
+        zeros_replicate rest pad rest_len
+            (λ i hi. get_or-drop (suc at) xs i 0 ∙ hz (suc at + i) omega omega) in
+    sym (take-append-drop at xs)
+    ∙ ap (λ ys. take at xs ++ ys) (drop-eq-get_or-cons xs at 0 omega)
+    ∙ ap (λ ys. take at xs ++ (get_or xs at 0 ∷ ys)) rest_zero
+
+last_of_zeros : (xs : List ℕ) (c pad : ℕ) → xs ++ [ c ] ≡ replicate pad 0 → c ≡ 0
+last_of_zeros xs c pad h =
+    let total : length xs + 1 ≡ pad =
+        sym (length-append xs [ c ]) ∙ ap length h ∙ length-replicate pad 0 in
+    let none_left : length xs - length xs ≡ 0 = omega in
+    let here : get_or (xs ++ [ c ]) (length xs) 0 ≡ c =
+        get_or-append_right xs [ c ] 0 (length xs) omega
+        ∙ ap (λ k. get_or [ c ] k 0) none_left in
+    sym here ∙ ap (λ ys. get_or ys (length xs) 0) h ∙ get_or-replicate 0 0 pad omega
+
+-- After opening in place, the bytes before the last non-zero one are the content.
+pub opened_layout : (dst sealed opened out : List ℕ) (m at c : ℕ)
+    → length sealed ≡ m → length opened ≡ m → at < m
+    → out ≡ (take 0 (take m (spliced dst 0 sealed)) ++ opened) ++ drop m (spliced dst 0 sealed)
+    → get_or out at 0 ≡ c
+    → ((k : ℕ) → at < k → k < m → get_or out k 0 ≡ 0)
+    → opened ≡ inner_plaintext (take at out) c (m - 1 - at)
+opened_layout dst sealed opened out m at c hs ho hat hout hc hz =
+    let back = drop (length sealed) dst in
+    let shape : out ≡ opened ++ back =
+        hout
+        ∙ ap (λ p. (take 0 (take m p) ++ opened) ++ drop m p) (splice_after [] dst sealed 0 refl)
+        ∙ replace_middle [] sealed back opened 0 m refl (omega only (hs)) (ho ∙ sym hs) in
+    let same : (k : ℕ) → k < m → get_or opened k 0 ≡ get_or out k 0 =
+        λ k hk.
+            sym (get_or-append opened back 0 k (omega only (hk, ho)))
+            ∙ ap (λ xs. get_or xs k 0) (sym shape) in
+    let front : take at opened ≡ take at out =
+        sym (take-append_of_le at opened back (omega only (hat, ho))) ∙ ap (take at) (sym shape) in
+    inner_shape opened at (m - 1 - at) omega
+        (λ k hk hlt. same k (omega only (hlt, ho)) ∙ hz k hk (omega only (hlt, ho)))
+    ∙ ap (λ xs. xs ++ (get_or opened at 0 ∷ replicate (m - 1 - at) 0)) front
+    ∙ ap (λ v. take at out ++ (v ∷ replicate (m - 1 - at) 0)) (same at hat ∙ hc)
+
+pub inner_unpadded : (content : List ℕ) (ctype : ℕ)
+    → content ++ [ ctype ] ≡ inner_plaintext content ctype 0
+unfolding replicate
+inner_unpadded content ctype = refl
+
+head_same : (x y : ℕ) (xs ys : List ℕ) → x ∷ xs ≡ y ∷ ys → x ≡ y
+head_same x y xs ys h = ap (λ l. get_or l 0 0) h
+
+tail_same : (x y : ℕ) (xs ys : List ℕ) → x ∷ xs ≡ y ∷ ys → xs ≡ ys
+tail_same x y xs ys h = ap (drop 1) h
+
+-- An unpadded inner plaintext has one reading: its content and type are unique.
+pub inner_unique : (one two : List ℕ) (c d pad : ℕ)
+    → ¬ (c ≡ 0) → ¬ (d ≡ 0)
+    → inner_plaintext one c 0 ≡ inner_plaintext two d pad
+    → (two ≡ one) × (d ≡ c)
+unfolding replicate
+inner_unique [] [] c d pad hc hd h = (refl, sym (head_same c d [] (replicate pad 0) h))
+inner_unique [] (y ∷ ys) c d pad hc hd h =
+    let sizes : 1 ≡ length (y ∷ (ys ++ (d ∷ replicate pad 0))) = ap length h in
+    absurd (omega (sizes, length-append ys (d ∷ replicate pad 0)))
+inner_unique (x ∷ xs) [] c d pad hc hd h =
+    absurd (hc (last_of_zeros xs c pad (tail_same x d (xs ++ [ c ]) (replicate pad 0) h)))
+inner_unique (x ∷ xs) (y ∷ ys) c d pad hc hd h =
+    let ih = inner_unique xs ys c d pad hc hd
+        (tail_same x y (xs ++ [ c ]) (ys ++ (d ∷ replicate pad 0)) h) in
+    (ap (λ l. l ++ ys) (ap (λ v. [ v ]) (sym (head_same x y (xs ++ [ c ]) (ys ++ (d ∷ replicate pad 0)) h)))
+        ∙ ap (λ l. x ∷ l) ih.0, ih.1)
+
+-- RecordRoundTrip: a record that opens under the key and nonce that sealed it yields exactly
+-- the content and content type that went in.
+pub record_round_trip : (key nonce content sealed content2 : List ℕ) (ctype ctype2 pad : ℕ)
+    → ¬ (ctype ≡ 0) → ¬ (ctype2 ≡ 0)
+    → IsXorStream key 1 nonce (inner_plaintext content ctype 0) sealed
+    → IsXorStream key 1 nonce sealed (inner_plaintext content2 ctype2 pad)
+    → (content2 ≡ content) × (ctype2 ≡ ctype)
+record_round_trip key nonce content sealed content2 ctype ctype2 pad hc hc2 h_seal h_open =
+    let same = aead_round_trip key nonce (inner_plaintext content ctype 0) sealed
+        (inner_plaintext content2 ctype2 pad) h_seal h_open in
+    inner_unique content content2 ctype ctype2 pad hc hc2
+        (ext_get_or 0 (inner_plaintext content ctype 0) (inner_plaintext content2 ctype2 pad) same.0 same.1)
+
+-- The same on the wire: what `protect` sealed into a record is what `unprotect` reads back from it.
+pub wire_round_trip : (key iv key2 iv2 content wire out : List ℕ) (seq seq2 ctype ctype2 n m : ℕ)
+    → key ≡ key2 → iv ≡ iv2 → seq ≡ seq2
+    → 21 ≤ ctype → 21 ≤ ctype2
+    → n ≡ length content + 22 → n ≤ length wire
+    → IsXorStream key 1 (xor_nonce iv seq) (inner_plaintext content ctype 0)
+        (window wire 5 (length content + 1))
+    → IsXorStream key2 1 (xor_nonce iv2 seq2) (window (take n wire) 5 (length (take n wire) - 21))
+        (inner_plaintext (take m out) ctype2 (length (take n wire) - 22 - m))
+    → (take m out ≡ content) × (ctype2 ≡ ctype)
+wire_round_trip key iv key2 iv2 content wire out seq seq2 ctype ctype2 n m hk hi hs hc hc2 hn hw h_seal h_open =
+    let cut : length (take n wire) ≡ n = omega (length-take n wire, hw) in
+    let size : length (take n wire) - 21 ≡ length content + 1 = omega only (cut, hn) in
+    let same_window : window (take n wire) 5 (length (take n wire) - 21) ≡ window wire 5 (length content + 1) =
+        ap (window (take n wire) 5) size
+        ∙ ap (take (length content + 1)) (drop-take 5 n wire)
+        ∙ take-take (length content + 1) (n - 5) (drop 5 wire)
+        ∙ ap (λ k. take k (drop 5 wire)) omega in
+    let h1 = subst (λ k. IsXorStream k 1 (xor_nonce iv2 seq2)
+        (window (take n wire) 5 (length (take n wire) - 21))
+        (inner_plaintext (take m out) ctype2 (length (take n wire) - 22 - m))) (sym hk) h_open in
+    let h2 = subst (λ v. IsXorStream key 1 (xor_nonce v seq2)
+        (window (take n wire) 5 (length (take n wire) - 21))
+        (inner_plaintext (take m out) ctype2 (length (take n wire) - 22 - m))) (sym hi) h1 in
+    let h3 = subst (λ q. IsXorStream key 1 (xor_nonce iv q)
+        (window (take n wire) 5 (length (take n wire) - 21))
+        (inner_plaintext (take m out) ctype2 (length (take n wire) - 22 - m))) (sym hs) h2 in
+    let h4 = subst (λ w. IsXorStream key 1 (xor_nonce iv seq) w
+        (inner_plaintext (take m out) ctype2 (length (take n wire) - 22 - m))) same_window h3 in
+    record_round_trip key (xor_nonce iv seq) content (window wire 5 (length content + 1)) (take m out)
+        ctype ctype2 (length (take n wire) - 22 - m)
+        (λ e. omega only (e, hc)) (λ e. omega only (e, hc2)) h_seal h4

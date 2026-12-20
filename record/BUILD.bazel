@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "tls_record",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//aead:crypto_aead",
+        "@rattle_crypto//ct:crypto_ct",
+    ],
+)
+
+rattle_test(
+    name = "tls_record_test",
+    size = "small",
+    crate = ":tls_record",
+)

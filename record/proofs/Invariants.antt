@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.tls_record.crate.given use last_nonzero-given
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub last_nonzero {𝓁} : last_nonzero-given {𝓁, _}
+last_nonzero = record {
+  scan = λ now.
+      (now.i ≤ now.args.end)
+      × ((k : ℕ) → now.i ≤ k → k < now.args.end → get_or now.args.buf.now k 0 ≡ 0);
+  scan-measure = λ now. now.i;
+}

@@ -1,0 +1,512 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! RFC 8446 Section 5 record layer with TLS_CHACHA20_POLY1305_SHA256 protection.
+
+ghost { from Prim.Native.Nat use ◌-◌ };
+ghost { from native.List use drop, get_or, length, replicate, take };
+ghost { from std.Bool use false, true };
+
+use crypto_aead::{open_in_place, seal_in_place};
+use crypto_ct::{zeroize, zeroize_32};
+
+pub const CT_CHANGE_CIPHER_SPEC: u8 = 20;
+pub const CT_ALERT: u8 = 21;
+pub const CT_HANDSHAKE: u8 = 22;
+pub const CT_APPLICATION_DATA: u8 = 23;
+
+/// `legacy_record_version` of every record except an initial ClientHello.
+pub const VERSION_TLS12: u16 = 0x0303;
+/// `legacy_record_version` that an initial ClientHello may carry.
+pub const VERSION_TLS10: u16 = 0x0301;
+
+pub const HEADER_LEN: usize = 5;
+pub const TAG_LEN: usize = 16;
+pub const MAX_PLAINTEXT_LEN: usize = 16384;
+pub const MAX_CIPHERTEXT_LEN: usize = 16384 + 256;
+pub const MAX_RECORD_LEN: usize = HEADER_LEN + MAX_CIPHERTEXT_LEN;
+/// Bytes that protection adds to a fragment: header, inner content type and tag.
+pub const RECORD_OVERHEAD: usize = HEADER_LEN + 1 + TAG_LEN;
+pub const MAX_SEQ: u64 = 0xffff_ffff_ffff_ffff;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum RecordError {
+    InvalidContentType,
+    InvalidVersion,
+    InvalidLength,
+    RecordOverflow,
+    BadRecordMac,
+    SequenceExhausted,
+    NoKeys,
+    OutputTooSmall,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct RecordHeader {
+    pub content_type: u8,
+    pub version: u16,
+    pub length: usize,
+}
+
+/// Encodes the 5-byte record header.
+pub fn encode_header(content_type: u8, version: u16, len: usize) -> [u8; 5]
+    requires { len < 65536 }
+    ensures { result ≡ specs.header_bytes content_type version len }
+{
+    [
+        content_type,
+        (version / 256) as u8,
+        (version % 256) as u8,
+        (len / 256) as u8,
+        (len % 256) as u8,
+    ]
+}
+
+/// Decodes a record header and rejects anything that can't start a valid TLS 1.3 record.
+pub fn parse_header(bytes: &[u8; 5]) -> Result<RecordHeader, RecordError>
+    ensures valid {
+        elim result [
+            Ok h ↦
+                specs.ValidHeader h.content_type h.version h.length
+                × (h.content_type ≡ specs.header_type bytes.now)
+                × (h.version ≡ specs.header_version bytes.now)
+                × (h.length ≡ specs.header_length bytes.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let content_type = bytes[0];
+    let version = bytes[1] as u16 * 256 + bytes[2] as u16;
+    let length = bytes[3] as usize * 256 + bytes[4] as usize;
+    if content_type < CT_CHANGE_CIPHER_SPEC || content_type > CT_APPLICATION_DATA {
+        return Err(RecordError::InvalidContentType);
+    }
+    if version != VERSION_TLS12 && version != VERSION_TLS10 {
+        return Err(RecordError::InvalidVersion);
+    }
+    if length > MAX_CIPHERTEXT_LEN {
+        return Err(RecordError::RecordOverflow);
+    }
+    if content_type != CT_APPLICATION_DATA {
+        if length > MAX_PLAINTEXT_LEN {
+            return Err(RecordError::RecordOverflow);
+        }
+        if length == 0 {
+            return Err(RecordError::InvalidLength);
+        }
+    }
+    Ok(RecordHeader { content_type, version, length })
+}
+
+/// Computes the RFC 8446 Section 5.3 nonce, `iv XOR pad64(seq)`.
+pub fn record_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12]
+    ensures { result ≡ specs.xor_nonce iv.now seq }
+{
+    [
+        iv[0],
+        iv[1],
+        iv[2],
+        iv[3],
+        iv[4] ^ (seq / 0x100_0000_0000_0000 % 256) as u8,
+        iv[5] ^ (seq / 0x1_0000_0000_0000 % 256) as u8,
+        iv[6] ^ (seq / 0x100_0000_0000 % 256) as u8,
+        iv[7] ^ (seq / 0x1_0000_0000 % 256) as u8,
+        iv[8] ^ (seq / 0x100_0000 % 256) as u8,
+        iv[9] ^ (seq / 0x1_0000 % 256) as u8,
+        iv[10] ^ (seq / 0x100 % 256) as u8,
+        iv[11] ^ (seq % 256) as u8,
+    ]
+}
+
+/// Copies `src` into `dst` at `off`.
+pub fn put(dst: &mut [u8], off: usize, src: &[u8])
+    requires { off + length src.now ≤ length dst.old }
+    ensures { dst.new ≡ specs.spliced dst.old off src.now }
+{
+    let end = off + src.len();
+    dst[off..end].copy_from_slice(src);
+}
+
+/// Finds the last non-zero byte of `buf[..end]`, which is where a `TLSInnerPlaintext` keeps its type.
+fn last_nonzero(buf: &[u8], end: usize) -> Option<usize>
+    requires { end ≤ length buf.now }
+    ensures found {
+        elim result [
+            Some at ↦
+                (at < end)
+                × ¬ (get_or buf.now at 0 ≡ 0)
+                × ((k : ℕ) → at < k → k < end → get_or buf.now k 0 ≡ 0)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i = end;
+    'scan: while i > 0 {
+        i -= 1;
+        if buf[i] != 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Keys and sequence number for one direction of one epoch.
+#[derive(Drop)]
+pub struct RecordProtection {
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+    pub seq: u64,
+    pub active: bool,
+}
+
+impl RecordProtection {
+    /// Creates a direction without keys, which refuses to protect or unprotect.
+    pub fn empty() -> RecordProtection
+        ensures { (result.active ≡ false) × (result.seq ≡ 0) × specs.AllZero result.key × specs.AllZero result.iv }
+    {
+        RecordProtection { key: [0u8; 32], iv: [0u8; 12], seq: 0, active: false }
+    }
+
+    /// Starts an epoch with fresh traffic keys and sequence number 0.
+    pub fn new(key: &[u8; 32], iv: &[u8; 12]) -> RecordProtection
+        ensures { (result.active ≡ true) × (result.seq ≡ 0) × (result.key ≡ key.now) × (result.iv ≡ iv.now) }
+    {
+        RecordProtection { key: *key, iv: *iv, seq: 0, active: true }
+    }
+
+    /// Zeroizes the key and IV and refuses all further use.
+    pub fn wipe(&mut self)
+        ensures wiped { specs.AllZero self.new.key × specs.AllZero self.new.iv }
+        ensures inactive { self.new.active ≡ false }
+    {
+        zeroize_32(&mut self.key);
+        zeroize(self.iv.as_mut_slice());
+        self.seq = 0;
+        self.active = false;
+    }
+
+    /// Writes one TLSCiphertext record that carries `plaintext` as `content_type`.
+    /// Returns the record's length.
+    pub fn protect(
+        &mut self,
+        content_type: u8,
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, RecordError>
+        ensures out_len { length out.new ≡ length out.old }
+        ensures keys_kept {
+            (self.new.key ≡ self.old.key) × (self.new.iv ≡ self.old.iv) × (self.new.active ≡ self.old.active)
+        }
+        ensures outcome {
+            elim result [
+                Ok n ↦
+                    (self.old.active ≡ true)
+                    × (self.old.seq < specs.MAX_SEQ)
+                    × (self.new.seq ≡ self.old.seq + 1)
+                    × (length plaintext.now ≤ specs.MAX_PLAINTEXT_LEN)
+                    × (n ≡ length plaintext.now + 22)
+                    × (n ≤ length out.new)
+              | Err _ ↦ (self.new.seq ≡ self.old.seq) × (out.new ≡ out.old)
+            ]
+        }
+        ensures sealed {
+            elim result [
+                Ok n ↦
+                    (take 5 out.new ≡ specs.header_bytes 23 771 (length plaintext.now + 17))
+                    × specs.IsXorStream self.old.key 1 (specs.xor_nonce self.old.iv self.old.seq)
+                        (specs.inner_plaintext plaintext.now content_type 0)
+                        (specs.window out.new 5 (length plaintext.now + 1))
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if !self.active {
+            return Err(RecordError::NoKeys);
+        }
+        if self.seq == MAX_SEQ {
+            return Err(RecordError::SequenceExhausted);
+        }
+        let len = plaintext.len();
+        if len > MAX_PLAINTEXT_LEN {
+            return Err(RecordError::RecordOverflow);
+        }
+        let total = len + RECORD_OVERHEAD;
+        if out.len() < total {
+            return Err(RecordError::OutputTooSmall);
+        }
+        let header = encode_header(CT_APPLICATION_DATA, VERSION_TLS12, len + 1 + TAG_LEN);
+        let inner_type = [content_type];
+        let sealed_end = HEADER_LEN + len + 1;
+        put(out, 0, &header);
+        put(out, HEADER_LEN, plaintext);
+        put(out, HEADER_LEN + len, &inner_type);
+        let nonce = record_nonce(&self.iv, self.seq);
+        let tag = seal_in_place(&self.key, &nonce, &header, &mut out[HEADER_LEN..sealed_end]);
+        put(out, sealed_end, &tag);
+        self.seq += 1;
+        Ok(total)
+    }
+
+    /// Opens one complete TLSCiphertext record into `out` and returns its real type and length.
+    /// Every failure zeroizes all of `out` and leaves the sequence number alone.
+    pub fn unprotect(
+        &mut self,
+        record: &[u8],
+        out: &mut [u8],
+    ) -> Result<(u8, usize), RecordError>
+        ensures out_len { length out.new ≡ length out.old }
+        ensures keys_kept {
+            (self.new.key ≡ self.old.key) × (self.new.iv ≡ self.old.iv) × (self.new.active ≡ self.old.active)
+        }
+        ensures outcome {
+            elim result [
+                Ok opened ↦
+                    (self.old.active ≡ true)
+                    × (self.old.seq < specs.MAX_SEQ)
+                    × (self.new.seq ≡ self.old.seq + 1)
+                    × (opened.1 ≤ specs.MAX_PLAINTEXT_LEN)
+                    × (opened.1 + 22 ≤ length record.now)
+                    × (opened.1 < length out.new)
+                    × (21 ≤ opened.0) × (opened.0 ≤ 23)
+                    × (¬ (opened.0 ≡ 23) → 1 ≤ opened.1)
+              | Err _ ↦ (self.new.seq ≡ self.old.seq) × specs.AllZero out.new
+            ]
+        }
+        ensures opened_stream {
+            elim result [
+                Ok opened ↦
+                    specs.IsXorStream self.old.key 1 (specs.xor_nonce self.old.iv self.old.seq)
+                        (specs.window record.now 5 (length record.now - 21))
+                        (specs.inner_plaintext (take opened.1 out.new) opened.0 (length record.now - 22 - opened.1))
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        match self.open_inner(record, out) {
+            Ok(opened) => {
+                self.seq += 1;
+                Ok(opened)
+            }
+            Err(e) => {
+                zeroize(out);
+                Err(e)
+            }
+        }
+    }
+
+    fn open_inner(&self, record: &[u8], out: &mut [u8]) -> Result<(u8, usize), RecordError>
+        ensures out_len { length out.new ≡ length out.old }
+        ensures outcome {
+            elim result [
+                Ok opened ↦
+                    (self.now.active ≡ true)
+                    × (self.now.seq < specs.MAX_SEQ)
+                    × (opened.1 ≤ specs.MAX_PLAINTEXT_LEN)
+                    × (opened.1 + 22 ≤ length record.now)
+                    × (opened.1 < length out.new)
+                    × (21 ≤ opened.0) × (opened.0 ≤ 23)
+                    × (¬ (opened.0 ≡ 23) → 1 ≤ opened.1)
+                    × specs.IsXorStream self.now.key 1 (specs.xor_nonce self.now.iv self.now.seq)
+                        (specs.window record.now 5 (length record.now - 21))
+                        (specs.inner_plaintext (take opened.1 out.new) opened.0 (length record.now - 22 - opened.1))
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if !self.active {
+            return Err(RecordError::NoKeys);
+        }
+        if self.seq == MAX_SEQ {
+            return Err(RecordError::SequenceExhausted);
+        }
+        let record_len = record.len();
+        if record_len < HEADER_LEN {
+            return Err(RecordError::InvalidLength);
+        }
+        if record[0] != CT_APPLICATION_DATA {
+            return Err(RecordError::InvalidContentType);
+        }
+        if record_len < RECORD_OVERHEAD {
+            return Err(RecordError::InvalidLength);
+        }
+        if record_len > MAX_RECORD_LEN {
+            return Err(RecordError::RecordOverflow);
+        }
+        let inner_len = record_len - HEADER_LEN - TAG_LEN;
+        if record[3] as usize * 256 + record[4] as usize != inner_len + TAG_LEN {
+            return Err(RecordError::InvalidLength);
+        }
+        if out.len() < inner_len {
+            return Err(RecordError::OutputTooSmall);
+        }
+        let sealed_end = HEADER_LEN + inner_len;
+        put(out, 0, &record[HEADER_LEN..sealed_end]);
+        let mut tag = [0u8; 16];
+        put(&mut tag, 0, &record[sealed_end..record_len]);
+        let nonce = record_nonce(&self.iv, self.seq);
+        if !open_in_place(&self.key, &nonce, &record[0..HEADER_LEN], &mut out[0..inner_len], &tag) {
+            return Err(RecordError::BadRecordMac);
+        }
+        let at = match last_nonzero(out, inner_len) {
+            Some(at) => at,
+            None => return Err(RecordError::InvalidContentType),
+        };
+        if at > MAX_PLAINTEXT_LEN {
+            return Err(RecordError::RecordOverflow);
+        }
+        let content_type = out[at];
+        if content_type < CT_ALERT || content_type > CT_APPLICATION_DATA {
+            return Err(RecordError::InvalidContentType);
+        }
+        if content_type != CT_APPLICATION_DATA && at == 0 {
+            return Err(RecordError::InvalidLength);
+        }
+        Ok((content_type, at))
+    }
+}
+
+/// Writes an unprotected record, as used before handshake keys exist.
+pub fn write_plaintext(
+    content_type: u8,
+    version: u16,
+    fragment: &[u8],
+    out: &mut [u8],
+) -> Result<usize, RecordError>
+    ensures out_len { length out.new ≡ length out.old }
+    ensures outcome {
+        elim result [
+            Ok n ↦
+                (1 ≤ length fragment.now)
+                × (length fragment.now ≤ specs.MAX_PLAINTEXT_LEN)
+                × (n ≡ length fragment.now + 5)
+                × (n ≤ length out.new)
+          | Err _ ↦ out.new ≡ out.old
+        ]
+    }
+{
+    let len = fragment.len();
+    if len == 0 {
+        return Err(RecordError::InvalidLength);
+    }
+    if len > MAX_PLAINTEXT_LEN {
+        return Err(RecordError::RecordOverflow);
+    }
+    let total = HEADER_LEN + len;
+    if out.len() < total {
+        return Err(RecordError::OutputTooSmall);
+    }
+    let header = encode_header(content_type, version, len);
+    put(out, 0, &header);
+    put(out, HEADER_LEN, fragment);
+    Ok(total)
+}
+
+/// Seals a fragment and opens it again with the peer's half of the same epoch.
+/// The contract is the RecordRoundTrip theorem, applied to `protect` and `unprotect` themselves.
+pub fn loopback(
+    tx: &mut RecordProtection,
+    rx: &mut RecordProtection,
+    content_type: u8,
+    plaintext: &[u8],
+    wire: &mut [u8],
+    out: &mut [u8],
+) -> Result<(u8, usize), RecordError>
+    requires {
+        (tx.old.key ≡ rx.old.key) × (tx.old.iv ≡ rx.old.iv) × (tx.old.seq ≡ rx.old.seq)
+        × (21 ≤ content_type)
+    }
+    ensures keys_kept {
+        (tx.new.key ≡ tx.old.key) × (tx.new.iv ≡ tx.old.iv)
+        × (rx.new.key ≡ rx.old.key) × (rx.new.iv ≡ rx.old.iv)
+    }
+    ensures round_trip {
+        elim result [
+            Ok opened ↦
+                (opened.0 ≡ content_type)
+                × (opened.1 ≡ length plaintext.now)
+                × (take opened.1 out.new ≡ plaintext.now)
+                × (tx.new.seq ≡ rx.new.seq)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let n = match tx.protect(content_type, plaintext, wire) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    match rx.unprotect(&wire[0..n], out) {
+        Ok(opened) => return Ok(opened),
+        Err(e) => return Err(e),
+    }
+}
+
+#[test]
+#[partial]
+fn test_headers() {
+    let h = encode_header(CT_HANDSHAKE, VERSION_TLS10, 512);
+    assert!(h == [22, 3, 1, 2, 0]);
+    assert!(parse_header(&h) == Ok(RecordHeader { content_type: 22, version: 0x0301, length: 512 }));
+    assert!(parse_header(&[23, 3, 3, 0x41, 0x00]).is_ok());
+    assert!(parse_header(&[23, 3, 3, 0x41, 0x01]) == Err(RecordError::RecordOverflow));
+    assert!(parse_header(&[22, 3, 3, 0x40, 0x01]) == Err(RecordError::RecordOverflow));
+    assert!(parse_header(&[22, 3, 3, 0, 0]) == Err(RecordError::InvalidLength));
+    assert!(parse_header(&[21, 3, 3, 0, 0]) == Err(RecordError::InvalidLength));
+    assert!(parse_header(&[24, 3, 3, 0, 1]) == Err(RecordError::InvalidContentType));
+    assert!(parse_header(&[22, 2, 0, 0, 1]) == Err(RecordError::InvalidVersion));
+}
+
+#[test]
+#[partial]
+fn test_nonce_is_iv_xor_padded_sequence() {
+    let iv = [0x5d, 0x31, 0x3e, 0xb2, 0x67, 0x12, 0x76, 0xee, 0x13, 0x00, 0x0b, 0x30];
+    assert!(record_nonce(&iv, 0) == iv);
+    assert!(record_nonce(&iv, 1) == [0x5d, 0x31, 0x3e, 0xb2, 0x67, 0x12, 0x76, 0xee, 0x13, 0x00, 0x0b, 0x31]);
+    assert!(
+        record_nonce(&iv, 0x0102_0304_0506_0708)
+            == [0x5d, 0x31, 0x3e, 0xb2, 0x66, 0x10, 0x75, 0xea, 0x16, 0x06, 0x0c, 0x38]
+    );
+}
+
+#[test]
+#[partial]
+fn test_protect_unprotect_and_failures() {
+    let key = [0x42u8; 32];
+    let iv = [0x24u8; 12];
+    let mut tx = RecordProtection::new(&key, &iv);
+    let mut rx = RecordProtection::new(&key, &iv);
+    let mut wire = [0u8; 128];
+    let mut out = [0u8; 128];
+    let msg = b"record layer payload";
+
+    assert!(loopback(&mut tx, &mut rx, CT_APPLICATION_DATA, msg, &mut wire, &mut out) == Ok((23, 20)));
+    assert!(out[0..20] == *msg && tx.seq == 1 && rx.seq == 1);
+    assert!(loopback(&mut tx, &mut rx, CT_APPLICATION_DATA, &[], &mut wire, &mut out) == Ok((23, 0)));
+
+    // A flipped tag bit fails, zeroizes the output and keeps the sequence number.
+    assert!(tx.protect(CT_ALERT, &[1, 0], &mut wire) == Ok(24));
+    wire[23] ^= 1;
+    let mut dirty = [0xaau8; 128];
+    assert!(rx.unprotect(&wire[0..24], &mut dirty) == Err(RecordError::BadRecordMac));
+    assert!(dirty == [0u8; 128] && rx.seq == 2);
+    wire[23] ^= 1;
+    assert!(rx.unprotect(&wire[0..24], &mut out) == Ok((21, 2)));
+
+    // Empty handshake content, all-zero inner plaintext and unknown inner types are refused.
+    assert!(tx.protect(CT_HANDSHAKE, &[], &mut wire) == Ok(22));
+    assert!(rx.unprotect(&wire[0..22], &mut out) == Err(RecordError::InvalidLength));
+    rx.seq = tx.seq;
+    assert!(tx.protect(0, &[0, 0], &mut wire) == Ok(24));
+    assert!(rx.unprotect(&wire[0..24], &mut out) == Err(RecordError::InvalidContentType));
+    rx.seq = tx.seq;
+    assert!(tx.protect(CT_CHANGE_CIPHER_SPEC, &[1], &mut wire) == Ok(23));
+    assert!(rx.unprotect(&wire[0..23], &mut out) == Err(RecordError::InvalidContentType));
+
+    // The last sequence number is never used.
+    tx.seq = MAX_SEQ - 1;
+    assert!(tx.protect(CT_APPLICATION_DATA, msg, &mut wire).is_ok() && tx.seq == MAX_SEQ);
+    assert!(tx.protect(CT_APPLICATION_DATA, msg, &mut wire) == Err(RecordError::SequenceExhausted));
+
+    tx.wipe();
+    assert!(tx.key == [0u8; 32] && tx.iv == [0u8; 12]);
+    assert!(tx.protect(CT_APPLICATION_DATA, msg, &mut wire) == Err(RecordError::NoKeys));
+}

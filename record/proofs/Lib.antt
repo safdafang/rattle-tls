@@ -1,0 +1,175 @@
+from RattleGenerated.Prelude use None, Some, ThisTarget, ⊤
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.tls_record.crate.needs use put-returns-goal
+from Rattle.tls_record.specs use splice_from_borrow
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.tls_record.crate.needs use
+    loopback-returns-in-Ok-clause-round_trip-goal,
+    impl-RecordProtection-open_inner-returns-clause-outcome-goal,
+    impl-RecordProtection-protect-returns-clause-sealed-goal, put-returns-goal
+from Rattle.tls_record.specs use
+    IsXorStream, between_is_window, header_bytes, inner_plaintext, inner_unpadded, opened_layout, placed_first, placed_layout,
+    sealed_layout, sealed_window, spliced, splice_from_borrow, window, wire_round_trip, xor_nonce
+from native.List use drop, elements, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length, length-append, length-take_of_le, lengths,
+    take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+pub put-returns {𝓁} : put-returns-goal {𝓁}
+put-returns known =
+    let end_eq = known.end.is ∙ ap (λ n. known.args.off + n) known.len.ensures.value in
+    known.end-dst
+    ∙ known.index.ensures.value.1
+    ∙ ap (λ xs. (take known.args.off (take known.end.result known.args.dst.old) ++ xs)
+            ++ drop known.end.result known.args.dst.old) known.copy_from_slice.ensures.value
+    ∙ splice_from_borrow known.args.dst.old known.args.src.now known.args.off known.end.result end_eq
+
+pub impl-RecordProtection-protect-returns-clause-sealed {𝓁} :
+    impl-RecordProtection-protect-returns-clause-sealed-goal {𝓁}
+impl-RecordProtection-protect-returns-clause-sealed known =
+    let content = known.args.plaintext.now in
+    let ctype = known.args.content_type in
+    let n = known.len-len.result in
+    let header = known.encode_header-header.result in
+    let e = known.sealed_end.result in
+    let sealed = known.borrow.new in
+    let inner = content ++ [ ctype ] in
+    let n_eq : n ≡ length content = known.len-len.ensures.value in
+    let placed = spliced (spliced (spliced known.args.out.old 0 header) 5 content) (5 + n) [ ctype ] in
+    let placed_eq : known.borrow-put-3.new ≡ placed =
+        known.put-3.ensures.value
+        ∙ ap (λ xs. spliced xs (5 + n) [ ctype ])
+            (known.put-2.ensures.value ∙ ap (λ xs. spliced xs 5 content) known.put.ensures.value) in
+    let (back, shape) = placed_layout known.args.out.old header content ctype n n_eq
+        known.encode_header-header.range-length in
+    let shape3 = placed_eq ∙ shape in
+    let inner_len : length inner ≡ n + 1 = length-append content [ ctype ] ∙ ap (λ k. k + 1) (sym n_eq) in
+    let e_eq : e ≡ 5 + length inner = omega only (known.sealed_end.is, inner_len) in
+    let lent : known.index.result.old ≡ inner =
+        known.index.ensures.value.0
+        ∙ between_is_window known.borrow-put-3.new 5 e (length inner) e_eq
+        ∙ sealed_window known.borrow-put-3.new header inner back shape3 known.encode_header-header.range-length in
+    let sealed_len : length sealed ≡ length inner = known.borrow.length ∙ ap length lent in
+    let out_eq : known.args.out.new
+        ≡ spliced ((take 5 (take e known.borrow-put-3.new) ++ sealed) ++ drop e known.borrow-put-3.new) e
+            known.seal_in_place-tag.result =
+        known.end-out
+        ∙ known.put-4.ensures.value
+        ∙ ap (λ xs. spliced xs e known.seal_in_place-tag.result)
+            (known.index.ensures.value.1
+            ∙ ap (λ xs. (take 5 (take e known.borrow-put-3.new) ++ xs) ++ drop e known.borrow-put-3.new)
+                known.end-value) in
+    let layout = sealed_layout known.borrow-put-3.new header inner back sealed
+        known.seal_in_place-tag.result e shape3 known.encode_header-header.range-length sealed_len e_eq in
+    let seal_window : window known.args.out.new 5 (length content + 1) ≡ sealed =
+        ap (λ k. window known.args.out.new 5 k) (sym (length-append content [ ctype ]))
+        ∙ ap (λ xs. window xs 5 (length inner)) out_eq ∙ layout.1 in
+    let stream1 = subst (λ x. IsXorStream known.args.self.old.key 1 known.record_nonce-nonce.result x sealed)
+        lent known.seal_in_place-tag.ensures.stream in
+    let stream2 = subst (λ x. IsXorStream known.args.self.old.key 1 x inner sealed)
+        known.record_nonce-nonce.ensures.value stream1 in
+    ( ap (take 5) out_eq ∙ layout.0 ∙ known.encode_header-header.ensures.value
+        ∙ ap (header_bytes 23 771) (omega only (n_eq))
+    , subst (λ x. IsXorStream known.args.self.old.key 1
+            (xor_nonce known.args.self.old.iv known.args.self.old.seq) (inner_plaintext content ctype 0) x)
+        (sym seal_window)
+        (subst (λ x. IsXorStream known.args.self.old.key 1
+            (xor_nonce known.args.self.old.iv known.args.self.old.seq) x sealed)
+            (inner_unpadded content ctype) stream2)
+    )
+
+pub impl-RecordProtection-open_inner-returns-clause-outcome {𝓁} :
+    impl-RecordProtection-open_inner-returns-clause-outcome-goal {𝓁}
+impl-RecordProtection-open_inner-returns-clause-outcome known =
+    let m = known.inner_len.result in
+    let at = known.in-Some.field-0 in
+    let c = known.element-out.value in
+    let wire = known.args.record.now in
+    let sealed = known.index.result.now in
+    let opened = known.borrow.new in
+    let dst = known.args.out.old in
+    let key = known.args.self.now.key in
+    let rec_len = known.len-record_len.ensures.value in
+    let m_eq : m ≡ length wire - 21 =
+        omega only (known.inner_len.is, rec_len) in
+    let sealed_eq : sealed ≡ window wire 5 (length wire - 21) =
+        known.index.ensures.value
+        ∙ between_is_window wire 5 known.sealed_end.result m known.sealed_end.is
+        ∙ ap (window wire 5) m_eq in
+    let sealed_len : length sealed ≡ m =
+        grind only (lengths, known.index.ensures.value, known.sealed_end.is, known.inner_len.is, rec_len,
+            known.if-record_len-lt22.is) in
+    let first : known.borrow-put.new ≡ spliced dst 0 sealed = known.put.ensures.value in
+    let lent_old : known.index-4.result.old ≡ sealed =
+        known.index-4.ensures.value.0 ∙ ap (λ p. take m p) first
+        ∙ placed_first dst sealed m (sym sealed_len) in
+    let opened_len : length opened ≡ m = known.borrow.length ∙ ap length lent_old ∙ sealed_len in
+    let out_eq : known.args.out.new
+        ≡ (take 0 (take m (spliced dst 0 sealed)) ++ opened) ++ drop m (spliced dst 0 sealed) =
+        known.end-out ∙ known.index-4.ensures.value.1
+        ∙ ap (λ p. (take 0 (take m p) ++ known.index-4.result.new) ++ drop m p) first
+        ∙ ap (λ x. (take 0 (take m (spliced dst 0 sealed)) ++ x) ++ drop m (spliced dst 0 sealed))
+            known.end-value in
+    let found = subst (λ r. elim r [
+          | Some p ↦ (p < m) × ¬ (get_or known.borrow-index.new p 0 ≡ 0)
+              × ((k : ℕ) → p < k → k < m → get_or known.borrow-index.new k 0 ≡ 0)
+          | None ↦ ⊤ ]) known.in-Some.is known.last_nonzero.ensures.found in
+    let c_eq : get_or known.args.out.new at 0 ≡ c =
+        ap (λ xs. get_or xs at 0) known.end-out ∙ grind only (known.element-out.is, get_elem?-eq-get_or, get_elem?-eq-none) in
+    let zeros = λ (k : ℕ) (lo : at < k) (hi : k < m).
+        ap (λ xs. get_or xs k 0) known.end-out ∙ found.2 k lo hi in
+    let shape = opened_layout dst sealed opened known.args.out.new m at c sealed_len opened_len found.0
+        out_eq c_eq zeros
+        ∙ ap (λ pad. inner_plaintext (take at known.args.out.new) c pad) (omega only (m_eq)) in
+    let nonce_eq = known.record_nonce-nonce.ensures.value in
+    let s0 = known.open_in_place.ensures.ok_stream known.if-not-open_in_place.is in
+    let s1 = subst (λ x. IsXorStream key 1 known.record_nonce-nonce.result x opened) (lent_old ∙ sealed_eq) s0 in
+    let s2 = subst (λ x. IsXorStream key 1 x (window wire 5 (length wire - 21)) opened) nonce_eq s1 in
+    let stream = subst (λ x. IsXorStream key 1 (xor_nonce known.args.self.now.iv known.args.self.now.seq)
+        (window wire 5 (length wire - 21)) x) shape s2 in
+    let out_len : length known.args.out.new ≡ length known.args.out.old = known.ranges.out-last_length in
+    let nonempty : ¬ (c ≡ 23) → 1 ≤ at =
+        elim known.not-then-content_type-ne23.branch [
+          | inl way ↦ λ ne. absurd (ne way.if-content_type-ne23.is)
+          | inr way ↦ λ _. omega only (way.if-at-eq0.is)
+        ] in
+    ( known.if-not-active.is
+    , omega only (known.if-seq-eq18446744073709551615.is, known.ranges.self-seq, known.wide_words.address_space)
+    , known.if-at-gt16384.is
+    , omega only (found.0, m_eq, rec_len, known.if-record_len-lt22.is)
+    , omega only (found.0, known.if-len-inner_len.is, known.len.ensures.value, out_len)
+    , known.if-content_type-lt21.is
+    , known.if-content_type-gt23.is
+    , nonempty
+    , stream
+    )
+
+pub loopback-returns-in-Ok-clause-round_trip {𝓁} : loopback-returns-in-Ok-clause-round_trip-goal {𝓁}
+loopback-returns-in-Ok-clause-round_trip known =
+    let content = known.args.plaintext.now in
+    let n = known.in-Ok.field-0 in
+    let m = known.in-Ok-unprotect.field-0.1 in
+    let wire = known.borrow-protect.new in
+    let sealed = rw known.in-Ok.is at known.protect.ensures.sealed in
+    let sent = rw known.in-Ok.is at known.protect.ensures.outcome in
+    let opened = rw known.in-Ok-unprotect.is at known.unprotect.ensures.opened_stream in
+    let got = rw known.in-Ok-unprotect.is at known.unprotect.ensures.outcome in
+    let opened2 = rw known.index.ensures.value at opened in
+    let same = wire_round_trip known.args.tx.old.key known.args.tx.old.iv known.args.rx.old.key
+        known.args.rx.old.iv content wire known.borrow-unprotect.new known.args.tx.old.seq
+        known.args.rx.old.seq known.args.content_type known.in-Ok-unprotect.field-0.0 n m
+        known.requires.0 known.requires.1 known.requires.2 known.requires.3 got.6 sent.4 sent.5
+        sealed.1 opened2 in
+    let content_len : m ≡ length content =
+        sym (length-take_of_le m known.borrow-unprotect.new (omega only (got.5))) ∙ ap length same.0 in
+    ( same.1
+    , content_len
+    , ap (take m) known.end-out ∙ same.0
+    , sent.2 ∙ ap (λ q. q + 1) known.requires.2 ∙ sym got.2
+    )
