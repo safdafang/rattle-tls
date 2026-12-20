@@ -1,0 +1,119 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Reproducible proved O3 single-threaded benchmarks for rattle-tls.
+
+use rattle_tls::record::RecordProtection;
+use rattle_tls::session::{ClientSession, ServerSession};
+use std::time::Instant;
+use tls_testdata::connect;
+
+#[partial]
+#[unconfined]
+fn report_us(label: &str, iters: u64, nanos: u128) {
+    if iters == 0 || nanos == 0 || nanos > 1_000_000_000_000_000 {
+        return;
+    }
+    let us_x100 = nanos / (iters as u128 * 10);
+    let per_second = iters as u128 * 1_000_000_000 / nanos;
+    println!("{:<40} {:>8}.{:02} us/op   {:>10} ops/s", label, us_x100 / 100, us_x100 % 100, per_second);
+}
+
+#[partial]
+#[unconfined]
+fn report_mib(label: &str, iters: u64, size: u64, nanos: u128) {
+    if nanos == 0 || iters > 1_000_000_000 || size > 1_000_000 {
+        return;
+    }
+    let mib_x10 = iters as u128 * size as u128 * 10_000_000_000 / 1_048_576 / nanos;
+    println!("{:<40} {:>8}.{} MiB/s", label, mib_x10 / 10, mib_x10 % 10);
+}
+
+#[partial]
+#[unconfined]
+fn bench_record(size: usize, iters: u64, seal_label: &str, open_label: &str) {
+    let plain = [0x5au8; 16384];
+    let mut wire = [0u8; 16500];
+    let mut out = [0u8; 16500];
+    if size > 16384 {
+        return;
+    }
+    let mut tx = RecordProtection::new(&[7u8; 32], &[9u8; 12]);
+    let mut len: usize = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < iters {
+        len = match tx.protect(23, &plain[0..size], &mut wire) {
+            Ok(n) => n,
+            Err(_) => panic!("protect"),
+        };
+        i += 1;
+    }
+    report_mib(seal_label, iters, size as u64, t0.elapsed().as_nanos());
+    assert!(len == size + 22);
+
+    // The last record opens again and again, at its own sequence number.
+    let mut rx = RecordProtection::new(&[7u8; 32], &[9u8; 12]);
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < iters {
+        rx.seq = iters - 1;
+        match rx.unprotect(&wire[0..size + 22], &mut out) {
+            Ok((_, n)) => assert!(n == size),
+            Err(_) => panic!("unprotect"),
+        }
+        i += 1;
+    }
+    report_mib(open_label, iters, size as u64, t0.elapsed().as_nanos());
+}
+
+#[partial]
+fn pair(hybrid: bool) -> (ClientSession, ServerSession) {
+    match connect(hybrid) {
+        Ok(p) => p,
+        Err(_) => panic!("handshake"),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn bench_handshake(hybrid: bool, iters: u64, label: &str) {
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < iters {
+        let (client, server) = pair(hybrid);
+        assert!(client.is_connected() && server.is_connected());
+        i += 1;
+    }
+    report_us(label, iters, t0.elapsed().as_nanos());
+}
+
+#[partial]
+#[unconfined]
+fn bench_key_update(iters: u64) {
+    let (mut client, mut server) = pair(false);
+    let mut wire = [0u8; 64];
+    let mut out = [0u8; 64];
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < iters {
+        let n = match client.write_key_update(false, &mut wire) {
+            Ok(n) => n,
+            Err(_) => panic!("write_key_update"),
+        };
+        assert!(server.decrypt_app_data(&wire[0..n], &mut out).is_ok());
+        i += 1;
+    }
+    report_us("KeyUpdate, sent and received", iters, t0.elapsed().as_nanos());
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    println!("=== rattle-tls O3 benchmarks (zero-allocation, single-threaded) ===");
+    bench_record(1024, 200_000, "record encrypt, 1 KiB", "record decrypt, 1 KiB");
+    bench_record(16384, 20_000, "record encrypt, 16 KiB", "record decrypt, 16 KiB");
+    bench_handshake(false, 300, "handshake X25519, client + server");
+    bench_handshake(true, 300, "handshake X25519MLKEM768, client + server");
+    bench_key_update(50_000);
+}
