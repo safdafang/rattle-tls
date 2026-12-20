@@ -1,0 +1,20 @@
+module(
+    name = "rattle_tls",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_crypto", version = "0.3.0")
+bazel_dep(name = "rattle_x509", version = "0.1.0")
+
+git_override(
+    module_name = "rattle_crypto",
+    commit = "f8c04ae78eb9a23abd0f68c13692b89665d924f8",
+    remote = "https://github.com/safdafang/rattle-crypto.git",
+)
+
+git_override(
+    module_name = "rattle_x509",
+    commit = "d30989c00548fd90301cf5318e64be1f63b81ef6",
+    remote = "https://github.com/safdafang/rattle-x509.git",
+)

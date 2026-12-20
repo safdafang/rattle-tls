@@ -1,0 +1,8 @@
+/bazel-*
+/user.bazelrc
+/MODULE.bazel.lock
+/.antt-cache/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
