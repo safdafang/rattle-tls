@@ -1,0 +1,1598 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Sans-IO TLS 1.3 client and server sessions. The caller moves records, and provides all
+//! entropy, the time and every buffer.
+
+ghost { from native.List use length };
+ghost { from std.Bool use false, true };
+
+use crypto_ct::{zeroize, zeroize_32};
+use crypto_mlkem::keygen_internal;
+use crypto_x25519::public_key;
+use tls_handshake::{
+    ALERT_CLOSE_NOTIFY, ALERT_LEVEL_FATAL, ALERT_LEVEL_WARNING, ALERT_USER_CANCELED,
+    EMPTY_ENCRYPTED_EXTENSIONS, GROUP_X25519MLKEM768, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY,
+    HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET,
+    HS_SERVER_HELLO, SharedSecret, alert_description, check_new_session_ticket,
+    decode_message_header, encode_alert, encode_certificate_verify, encode_finished,
+    encode_key_update, hybrid_finish, hybrid_respond, parse_alert, parse_certificate_message,
+    parse_certificate_verify, parse_client_hello, parse_encrypted_extensions, parse_finished,
+    parse_key_update, parse_server_hello, read_32, select_group, sign_transcript,
+    verify_server_chain, verify_transcript, write_certificate, write_server_hello, x25519_shared,
+};
+use tls_keyschedule::{
+    Transcript, check_finished, client_application_traffic_secret_0,
+    client_handshake_traffic_secret, early_secret, handshake_secret, master_secret,
+    server_application_traffic_secret_0, server_handshake_traffic_secret, traffic_keys,
+    update_traffic_secret, verify_data,
+};
+use tls_record::{
+    CT_ALERT, CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, HEADER_LEN, RecordError,
+    RecordProtection, VERSION_TLS10, VERSION_TLS12, parse_header, put, write_plaintext,
+};
+
+pub use tls_handshake::TlsError;
+
+pub const PHASE_START: u8 = 0;
+pub const PHASE_WAIT_SERVER_HELLO: u8 = 1;
+pub const PHASE_WAIT_ENCRYPTED_EXTENSIONS: u8 = 2;
+pub const PHASE_WAIT_CERTIFICATE: u8 = 3;
+pub const PHASE_WAIT_CERTIFICATE_VERIFY: u8 = 4;
+pub const PHASE_WAIT_SERVER_FINISHED: u8 = 5;
+pub const PHASE_SEND_CLIENT_FINISHED: u8 = 6;
+pub const PHASE_CONNECTED: u8 = 7;
+pub const PHASE_CLOSED: u8 = 8;
+pub const PHASE_FAILED: u8 = 9;
+
+/// The server's own phases between START and CONNECTED.
+pub const PHASE_SEND_SERVER_FLIGHT: u8 = 1;
+pub const PHASE_WAIT_CLIENT_FINISHED: u8 = 2;
+
+/// Output sizes that are always enough.
+pub const CLIENT_HELLO_RECORD_LEN: usize = 1635;
+pub const CLIENT_FINISHED_LEN: usize = 64;
+pub const SERVER_FLIGHT_OVERHEAD: usize = 1500;
+pub const KEY_UPDATE_RECORD_LEN: usize = 27;
+pub const ALERT_RECORD_LEN: usize = 24;
+/// What `encrypt_app_data` adds to its plaintext, with a KeyUpdate that it may owe.
+pub const APP_DATA_OVERHEAD: usize = 49;
+
+const MAX_FRAGMENT: usize = 16384;
+const MAX_MESSAGES: usize = 16384;
+const CCS_RECORD: [u8; 6] = [20, 3, 3, 0, 1, 1];
+
+fn record_error(e: RecordError) -> TlsError {
+    match e {
+        RecordError::InvalidContentType => TlsError::UnexpectedMessage,
+        RecordError::InvalidVersion => TlsError::ProtocolVersion,
+        RecordError::InvalidLength => TlsError::DecodeError,
+        RecordError::RecordOverflow => TlsError::RecordOverflow,
+        RecordError::BadRecordMac => TlsError::BadRecordMac,
+        RecordError::SequenceExhausted => TlsError::InternalError,
+        RecordError::NoKeys => TlsError::InternalError,
+        RecordError::OutputTooSmall => TlsError::OutputTooSmall,
+    }
+}
+
+/// How long the first record in `stream` is, once its header is there. The record itself may
+/// still be incomplete.
+pub fn record_length(stream: &[u8]) -> Result<Option<usize>, TlsError> {
+    if stream.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    match parse_header(&[stream[0], stream[1], stream[2], stream[3], stream[4]]) {
+        Ok(h) => Ok(Some(HEADER_LEN + h.length)),
+        Err(e) => Err(record_error(e)),
+    }
+}
+
+/// A complete handshake message: its type, and where it starts and ends in the buffer.
+#[derive(Clone, Copy, Drop)]
+struct Message {
+    kind: u8,
+    start: usize,
+    end: usize,
+}
+
+/// Puts handshake messages back together from record fragments.
+#[derive(Drop)]
+struct Assembler {
+    buf: [u8; 16384],
+    pos: usize,
+    len: usize,
+    ghost order: { (pos ≤ len) × (len ≤ specs.MAX_MESSAGE_LEN) },
+}
+
+impl Assembler {
+    fn new() -> Assembler {
+        Assembler { buf: [0u8; 16384], pos: 0, len: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos == self.len
+    }
+
+    /// Appends a fragment after the bytes that no message has used yet.
+    fn push(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        let from = self.pos;
+        let rest = self.len - from;
+        if from > 0 {
+            let mut i: usize = 0;
+            'shift: while i < rest {
+                self.buf[i] = self.buf[from + i];
+                i += 1;
+            }
+            self.pos = 0;
+            self.len = rest;
+        }
+        if data.len() > MAX_MESSAGES - rest {
+            return Err(TlsError::DecodeError);
+        }
+        put(&mut self.buf, rest, data);
+        self.len = rest + data.len();
+        Ok(())
+    }
+
+    /// Takes the next complete message. Each one moves the position by at least its header.
+    fn next(&mut self) -> Result<Option<Message>, TlsError>
+        ensures progress {
+            elim result [
+                Ok found ↦ elim found [
+                    Some m ↦
+                        (m.start ≡ self.old.pos) × (m.start + 4 ≤ m.end) × (m.end ≡ self.new.pos)
+                        × (self.new.len ≡ self.old.len)
+                  | None ↦ (self.new.pos ≡ self.old.pos) × (self.new.len ≡ self.old.len)
+                ]
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let start = self.pos;
+        let held = self.len - start;
+        if held < 4 {
+            return Ok(None);
+        }
+        let header = [self.buf[start], self.buf[start + 1], self.buf[start + 2], self.buf[start + 3]];
+        let (kind, size) = decode_message_header(&header);
+        if size > MAX_MESSAGES - 4 {
+            return Err(TlsError::DecodeError);
+        }
+        if held < size + 4 {
+            return Ok(None);
+        }
+        let end = start + 4 + size;
+        self.pos = end;
+        Ok(Some(Message { kind, start, end }))
+    }
+
+    fn wipe(&mut self)
+        ensures { specs.AllZero self.new.buf }
+    {
+        zeroize(self.buf.as_mut_slice());
+        self.pos = 0;
+        self.len = 0;
+    }
+}
+
+fn protection(secret: &[u8; 32]) -> RecordProtection
+    ensures { (result.active ≡ true) × (result.seq ≡ 0) }
+{
+    let mut keys = traffic_keys(secret);
+    let out = RecordProtection::new(&keys.key, &keys.iv);
+    keys.wipe();
+    out
+}
+
+/// Seals one message as a handshake record at `pos` and returns where the record ends.
+fn seal(tx: &mut RecordProtection, message: &[u8], out: &mut [u8], pos: usize) -> Result<usize, TlsError>
+    requires { pos ≤ length out.old }
+    ensures out_len { length out.new ≡ length out.old }
+    ensures inside { elim result [ Ok end_pos ↦ (pos ≤ end_pos) × (end_pos ≤ length out.new) | Err _ ↦ ⊤ ] }
+{
+    match tx.protect(CT_HANDSHAKE, message, &mut out[pos..]) {
+        Ok(n) => Ok(pos + n),
+        Err(e) => Err(record_error(e)),
+    }
+}
+
+/// What the handshake secret gives, in the order of use.
+struct HandshakeKeys {
+    client: [u8; 32],
+    server: [u8; 32],
+    master: [u8; 32],
+}
+
+impl Drop for HandshakeKeys {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl HandshakeKeys {
+    fn derive(shared: &SharedSecret, hello_hash: &[u8; 32]) -> HandshakeKeys {
+        let mut early = early_secret();
+        let mut secret = handshake_secret(&early, &shared.bytes[0..shared.len]);
+        let client = client_handshake_traffic_secret(&secret, hello_hash);
+        let server = server_handshake_traffic_secret(&secret, hello_hash);
+        let master = master_secret(&secret);
+        zeroize_32(&mut early);
+        zeroize_32(&mut secret);
+        HandshakeKeys { client, server, master }
+    }
+
+    fn wipe(&mut self)
+        ensures { specs.AllZero self.new.client × specs.AllZero self.new.server × specs.AllZero self.new.master }
+    {
+        zeroize_32(&mut self.client);
+        zeroize_32(&mut self.server);
+        zeroize_32(&mut self.master);
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Event {
+    /// Application data, which starts at the beginning of the output.
+    Data,
+    /// A ticket, a KeyUpdate or a part of one. The session has dealt with it.
+    Control,
+    /// The peer sent close_notify. The answer waits in `take_alert`.
+    Closed,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Received {
+    pub event: Event,
+    pub len: usize,
+}
+
+/// The part that both roles share: the phase, the traffic secrets and the records.
+struct Channel {
+    phase: u8,
+    is_client: bool,
+    owes_update: bool,
+    tx: RecordProtection,
+    rx: RecordProtection,
+    tx_secret: [u8; 32],
+    rx_secret: [u8; 32],
+    asm: Assembler,
+    alert: [u8; 24],
+    alert_len: usize,
+    ghost known_phase: { phase ≤ specs.FAILED },
+    ghost alert_fits: { alert_len ≤ 24 },
+    ghost ended_wiped: {
+        specs.Ended phase →
+            (tx.active ≡ false) × (rx.active ≡ false)
+            × specs.AllZero tx.key × specs.AllZero tx.iv × specs.AllZero rx.key × specs.AllZero rx.iv
+            × specs.AllZero tx_secret × specs.AllZero rx_secret × specs.AllZero asm.buf
+    },
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.tx.wipe();
+        self.rx.wipe();
+        zeroize_32(&mut self.tx_secret);
+        zeroize_32(&mut self.rx_secret);
+        self.asm.wipe();
+    }
+}
+
+impl Channel {
+    fn new(is_client: bool) -> Channel
+        ensures { result.phase ≡ specs.START }
+    {
+        Channel {
+            phase: PHASE_START,
+            is_client,
+            owes_update: false,
+            tx: RecordProtection::empty(),
+            rx: RecordProtection::empty(),
+            tx_secret: [0u8; 32],
+            rx_secret: [0u8; 32],
+            asm: Assembler::new(),
+            alert: [0u8; 24],
+            alert_len: 0,
+        }
+    }
+
+    fn state_error(&self) -> TlsError {
+        if self.phase == PHASE_CLOSED { TlsError::Closed } else { TlsError::WrongState }
+    }
+
+    /// Wipes every traffic secret and key, and enters CLOSED or FAILED.
+    fn end(&mut self, phase: u8)
+        requires { (specs.CLOSED ≤ phase) × (phase ≤ specs.FAILED) }
+        ensures phase_set { self.new.phase ≡ phase }
+    {
+        self.tx.wipe();
+        self.rx.wipe();
+        zeroize_32(&mut self.tx_secret);
+        zeroize_32(&mut self.rx_secret);
+        self.asm.wipe();
+        self.owes_update = false;
+        self.phase = phase;
+    }
+
+    /// Prepares an alert under the keys that are still in place.
+    fn queue_alert(&mut self, level: u8, description: u8)
+        requires { self.old.phase ≤ specs.CONNECTED }
+        ensures phase_kept { self.new.phase ≡ self.old.phase }
+    {
+        let body = encode_alert(level, description);
+        let written = if self.tx.active {
+            self.tx.protect(CT_ALERT, &body, &mut self.alert)
+        } else {
+            write_plaintext(CT_ALERT, VERSION_TLS12, &body, &mut self.alert)
+        };
+        self.alert_len = match written {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+    }
+
+    fn fail(&mut self, e: TlsError)
+        requires { self.old.phase ≤ specs.CONNECTED }
+        ensures failed { self.new.phase ≡ specs.FAILED }
+    {
+        match e {
+            // The peer has given up already, so it gets no answer.
+            TlsError::PeerAlert => {}
+            _ => self.queue_alert(ALERT_LEVEL_FATAL, alert_description(e)),
+        }
+        self.end(PHASE_FAILED);
+    }
+
+    fn take_alert(&mut self, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures out_len { length out.new ≡ length out.old }
+        ensures phase_kept { self.new.phase ≡ self.old.phase }
+        ensures fits { elim result [ Ok n ↦ n ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        let n = self.alert_len;
+        if out.len() < n {
+            return Err(TlsError::OutputTooSmall);
+        }
+        put(out, 0, &self.alert[0..n]);
+        self.alert_len = 0;
+        Ok(n)
+    }
+
+    fn close(&mut self)
+        ensures step { specs.Step self.old.phase self.new.phase }
+        ensures ended { specs.Ended self.new.phase }
+    {
+        if self.phase <= PHASE_CONNECTED {
+            self.queue_alert(ALERT_LEVEL_WARNING, ALERT_CLOSE_NOTIFY);
+            self.end(PHASE_CLOSED);
+        }
+    }
+
+    /// Takes in one record during the handshake, and adds its messages to the buffer.
+    fn read_flight(&mut self, record: &[u8], ccs_allowed: bool, scratch: &mut [u8]) -> Result<(), TlsError>
+        requires { self.old.phase ≤ specs.CONNECTED }
+        ensures phase_kept { self.new.phase ≡ self.old.phase }
+        ensures scratch_len { length scratch.new ≡ length scratch.old }
+    {
+        if record.len() < HEADER_LEN {
+            return Err(TlsError::DecodeError);
+        }
+        let header = match parse_header(&[record[0], record[1], record[2], record[3], record[4]]) {
+            Ok(h) => h,
+            Err(e) => return Err(record_error(e)),
+        };
+        if record.len() != HEADER_LEN + header.length {
+            return Err(TlsError::DecodeError);
+        }
+        if header.content_type == CT_CHANGE_CIPHER_SPEC {
+            // RFC 8446 Section 5: one byte 0x01, dropped while a handshake is under way.
+            if ccs_allowed && header.length == 1 && record[5] == 1 {
+                return Ok(());
+            }
+            return Err(TlsError::UnexpectedMessage);
+        }
+        if header.content_type == CT_APPLICATION_DATA {
+            let (content_type, len) = match self.rx.unprotect(record, scratch) {
+                Ok(opened) => opened,
+                Err(e) => return Err(if self.rx.active { record_error(e) } else { TlsError::UnexpectedMessage }),
+            };
+            if content_type == CT_HANDSHAKE {
+                return self.asm.push(&scratch[0..len]);
+            }
+            if content_type == CT_ALERT {
+                return Err(match parse_alert(&scratch[0..len]) {
+                    Ok(_) => TlsError::PeerAlert,
+                    Err(e) => e,
+                });
+            }
+            return Err(TlsError::UnexpectedMessage);
+        }
+        if header.content_type == CT_ALERT {
+            // A client that rejects the ServerHello has no keys for its alert.
+            if self.rx.active && self.is_client {
+                return Err(TlsError::UnexpectedMessage);
+            }
+            return Err(match parse_alert(&record[HEADER_LEN..]) {
+                Ok(_) => TlsError::PeerAlert,
+                Err(e) => e,
+            });
+        }
+        if self.rx.active {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        if header.length > MAX_FRAGMENT {
+            return Err(TlsError::RecordOverflow);
+        }
+        self.asm.push(&record[HEADER_LEN..])
+    }
+
+    /// Sends a KeyUpdate under the old key and moves to the next sending key.
+    fn rotate(&mut self, request: bool, out: &mut [u8]) -> Result<usize, TlsError>
+        requires { self.old.phase ≡ specs.CONNECTED }
+        ensures phase_kept { self.new.phase ≡ self.old.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures size { elim result [ Ok n ↦ (n ≡ 27) × (n ≤ length out.new) | Err _ ↦ ⊤ ] }
+    {
+        match self.tx.protect(CT_HANDSHAKE, &encode_key_update(request), out) {
+            Ok(n) => {
+                update_traffic_secret(&mut self.tx_secret);
+                self.tx = protection(&self.tx_secret);
+                self.owes_update = false;
+                Ok(n)
+            }
+            Err(e) => Err(record_error(e)),
+        }
+    }
+
+    fn write_key_update(&mut self, request: bool, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.phase self.new.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [ Ok n ↦ (self.old.phase ≡ specs.CONNECTED) × (n ≤ length out.new) | Err _ ↦ ⊤ ]
+        }
+        ensures refused { ¬ (self.old.phase ≡ specs.CONNECTED) → self.new.phase ≡ self.old.phase }
+    {
+        if self.phase != PHASE_CONNECTED {
+            return Err(self.state_error());
+        }
+        if out.len() < KEY_UPDATE_RECORD_LEN {
+            return Err(TlsError::OutputTooSmall);
+        }
+        match self.rotate(request, out) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                self.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    fn encrypt_app_data(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.phase self.new.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [
+                Ok n ↦
+                    (self.old.phase ≡ specs.CONNECTED) × (self.new.phase ≡ specs.CONNECTED)
+                    × (length plaintext.now ≤ 16384) × (n ≤ length out.new)
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures refused {
+            ¬ (self.old.phase ≡ specs.CONNECTED) → (out.new ≡ out.old) × (self.new.phase ≡ self.old.phase)
+        }
+    {
+        if self.phase != PHASE_CONNECTED {
+            return Err(self.state_error());
+        }
+        let len = plaintext.len();
+        if len > MAX_FRAGMENT {
+            return Err(TlsError::RecordOverflow);
+        }
+        if out.len() < len + APP_DATA_OVERHEAD {
+            return Err(TlsError::OutputTooSmall);
+        }
+        // RFC 8446 Section 4.6.3: a requested KeyUpdate goes before the next application data.
+        let start = if self.owes_update {
+            match self.rotate(false, out) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.fail(e);
+                    return Err(e);
+                }
+            }
+        } else {
+            0
+        };
+        match self.tx.protect(CT_APPLICATION_DATA, plaintext, &mut out[start..]) {
+            Ok(n) => Ok(start + n),
+            Err(e) => {
+                let e = record_error(e);
+                self.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    fn decrypt_app_data(&mut self, record: &[u8], out: &mut [u8]) -> Result<Received, TlsError>
+        ensures step { specs.Step self.old.phase self.new.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [
+                Ok r ↦ (self.old.phase ≡ specs.CONNECTED) × (r.len ≤ length out.new)
+              | Err _ ↦ specs.AllZero out.new
+            ]
+        }
+        ensures refused { ¬ (self.old.phase ≡ specs.CONNECTED) → self.new.phase ≡ self.old.phase }
+    {
+        if self.phase != PHASE_CONNECTED {
+            zeroize(out);
+            return Err(self.state_error());
+        }
+        if out.len() < record.len() {
+            zeroize(out);
+            return Err(TlsError::OutputTooSmall);
+        }
+        match self.open_connected(record, out) {
+            Ok(r) => {
+                if r.event == Event::Closed {
+                    self.queue_alert(ALERT_LEVEL_WARNING, ALERT_CLOSE_NOTIFY);
+                    self.end(PHASE_CLOSED);
+                }
+                Ok(r)
+            }
+            Err(e) => {
+                zeroize(out);
+                self.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    fn open_connected(&mut self, record: &[u8], out: &mut [u8]) -> Result<Received, TlsError>
+        requires { self.old.phase ≡ specs.CONNECTED }
+        ensures phase_kept { self.new.phase ≡ self.old.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures inside { elim result [ Ok r ↦ r.len ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        let (content_type, len) = match self.rx.unprotect(record, out) {
+            Ok(opened) => opened,
+            Err(e) => return Err(record_error(e)),
+        };
+        if content_type != CT_HANDSHAKE && !self.asm.is_empty() {
+            // Nothing may come between the fragments of a handshake message.
+            return Err(TlsError::UnexpectedMessage);
+        }
+        if content_type == CT_APPLICATION_DATA {
+            return Ok(Received { event: Event::Data, len });
+        }
+        if content_type == CT_ALERT {
+            let (_, description) = match parse_alert(&out[0..len]) {
+                Ok(a) => a,
+                Err(e) => return Err(e),
+            };
+            if description == ALERT_CLOSE_NOTIFY {
+                return Ok(Received { event: Event::Closed, len: 0 });
+            }
+            if description == ALERT_USER_CANCELED {
+                return Ok(Received { event: Event::Control, len: 0 });
+            }
+            return Err(TlsError::PeerAlert);
+        }
+        match self.asm.push(&out[0..len]) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        zeroize(out);
+        match self.post_handshake() {
+            Ok(()) => Ok(Received { event: Event::Control, len: 0 }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Handles every complete message that arrived after the handshake.
+    fn post_handshake(&mut self) -> Result<(), TlsError>
+        requires { self.old.phase ≡ specs.CONNECTED }
+        ensures phase_kept { self.new.phase ≡ self.old.phase }
+    {
+        'messages: loop {
+            let m = match self.asm.next() {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if m.kind == HS_KEY_UPDATE {
+                let request = match parse_key_update(&self.asm.buf[m.start + 4..m.end]) {
+                    Ok(r) => r,
+                    Err(e) => return Err(e),
+                };
+                // The key changes here, so no other message may share this record.
+                if !self.asm.is_empty() {
+                    return Err(TlsError::UnexpectedMessage);
+                }
+                update_traffic_secret(&mut self.rx_secret);
+                self.rx = protection(&self.rx_secret);
+                if request {
+                    self.owes_update = true;
+                }
+            } else if m.kind == HS_NEW_SESSION_TICKET && self.is_client {
+                match check_new_session_ticket(&self.asm.buf[m.start + 4..m.end]) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                return Err(TlsError::UnexpectedMessage);
+            }
+        }
+    }
+}
+
+/// The client's own randomness. Every field has to be fresh for each session.
+#[derive(Drop)]
+pub struct ClientEntropy {
+    pub random: [u8; 32],
+    pub session_id: [u8; 32],
+    pub x25519_secret: [u8; 32],
+    pub mlkem_d: [u8; 32],
+    pub mlkem_z: [u8; 32],
+}
+
+/// A TLS 1.3 client that authenticates its server by an Ed25519 certificate chain.
+pub struct ClientSession {
+    ch: Channel,
+    transcript: Transcript,
+    random: [u8; 32],
+    session_id: [u8; 32],
+    offer_hybrid: bool,
+    offer_x25519: bool,
+    host: [u8; 255],
+    host_len: usize,
+    x25519_secret: [u8; 32],
+    mlkem_dk: [u8; 2400],
+    master: [u8; 32],
+    own_finished: [u8; 32],
+    server_random: [u8; 32],
+    params_ok: bool,
+    name_ok: bool,
+    server_key: [u8; 32],
+    not_before: u64,
+    not_after: u64,
+    verified_at: u64,
+    signature_ok: bool,
+    expected: [u8; 32],
+    received: [u8; 32],
+    ghost host_fits: { host_len ≤ 255 },
+    ghost evidence: {
+        specs.ClientEvidence ch.phase server_random params_ok name_ok not_before not_after verified_at
+            signature_ok expected received
+    },
+    ghost ephemeral_wiped: {
+        specs.WAIT_ENCRYPTED_EXTENSIONS ≤ ch.phase → specs.AllZero x25519_secret × specs.AllZero mlkem_dk
+    },
+    ghost master_wiped: { specs.SEND_CLIENT_FINISHED ≤ ch.phase → specs.AllZero master },
+}
+
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        self.wipe_ephemeral();
+        zeroize_32(&mut self.master);
+    }
+}
+
+impl ClientSession {
+    /// Starts a client for the server `host`, which offers the given groups.
+    pub fn new(
+        host: &[u8],
+        offer_hybrid: bool,
+        offer_x25519: bool,
+        entropy: &ClientEntropy,
+    ) -> Result<ClientSession, TlsError>
+        ensures { elim result [ Ok s ↦ s.ch.phase ≡ specs.START | Err _ ↦ ⊤ ] }
+    {
+        let host_len = host.len();
+        if host_len == 0 || host_len > 255 || !(offer_hybrid || offer_x25519) {
+            return Err(TlsError::InternalError);
+        }
+        let mut name = [0u8; 255];
+        put(&mut name, 0, host);
+        let mut ek = [0u8; 1184];
+        let mut dk = [0u8; 2400];
+        if offer_hybrid {
+            keygen_internal(&entropy.mlkem_d, &entropy.mlkem_z, &mut ek, &mut dk);
+        }
+        let session = ClientSession {
+            ch: Channel::new(true),
+            transcript: Transcript::new(),
+            random: entropy.random,
+            session_id: entropy.session_id,
+            offer_hybrid,
+            offer_x25519,
+            host: name,
+            host_len,
+            x25519_secret: entropy.x25519_secret,
+            mlkem_dk: dk,
+            master: [0u8; 32],
+            own_finished: [0u8; 32],
+            server_random: [0u8; 32],
+            params_ok: false,
+            name_ok: false,
+            server_key: [0u8; 32],
+            not_before: 0,
+            not_after: 0,
+            verified_at: 0,
+            signature_ok: false,
+            expected: [0u8; 32],
+            received: [0u8; 32],
+        };
+        zeroize(dk.as_mut_slice());
+        Ok(session)
+    }
+
+    pub fn phase(&self) -> u8
+        ensures { result ≡ self.now.ch.phase }
+    {
+        self.ch.phase
+    }
+
+    pub fn is_connected(&self) -> bool
+        ensures { result ≡ true → self.now.ch.phase ≡ specs.CONNECTED }
+    {
+        self.ch.phase == PHASE_CONNECTED
+    }
+
+    fn wipe_ephemeral(&mut self)
+        ensures wiped { specs.AllZero self.new.x25519_secret × specs.AllZero self.new.mlkem_dk }
+        ensures phase_kept { self.new.ch ≡ self.old.ch }
+        ensures master_kept { self.new.master ≡ self.old.master }
+    {
+        zeroize_32(&mut self.x25519_secret);
+        zeroize(self.mlkem_dk.as_mut_slice());
+    }
+
+    fn fail(&mut self, e: TlsError)
+        requires { self.old.ch.phase ≤ specs.CONNECTED }
+        ensures failed { self.new.ch.phase ≡ specs.FAILED }
+    {
+        self.wipe_ephemeral();
+        zeroize_32(&mut self.master);
+        zeroize_32(&mut self.own_finished);
+        self.ch.fail(e);
+    }
+
+    /// Writes the record with the ClientHello.
+    pub fn write_client_hello(&mut self, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures not_connected { self.new.ch.phase ≡ specs.CONNECTED → self.old.ch.phase ≡ specs.CONNECTED }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures fits { elim result [ Ok n ↦ n ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        if self.ch.phase != PHASE_START {
+            return Err(self.ch.state_error());
+        }
+        if out.len() < CLIENT_HELLO_RECORD_LEN {
+            return Err(TlsError::OutputTooSmall);
+        }
+        // An ML-KEM decapsulation key contains its encapsulation key.
+        let mut ek = [0u8; 1184];
+        put(&mut ek, 0, &self.mlkem_dk[1152..2336]);
+        let pk = public_key(&self.x25519_secret);
+        let mut message = [0u8; 1630];
+        let n = tls_handshake::write_client_hello(
+            &self.random,
+            &self.session_id,
+            &self.host[0..self.host_len],
+            self.offer_hybrid,
+            self.offer_x25519,
+            &ek,
+            &pk,
+            &mut message,
+        );
+        self.transcript.update(&message[0..n]);
+        match write_plaintext(CT_HANDSHAKE, VERSION_TLS10, &message[0..n], out) {
+            Ok(total) => {
+                self.ch.phase = PHASE_WAIT_SERVER_HELLO;
+                Ok(total)
+            }
+            Err(e) => {
+                let e = record_error(e);
+                self.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Takes in one complete record of the server's flight. `scratch` has to be at least as long
+    /// as the record. The root certificate and the time are only used for a Certificate message.
+    /// On success in phase SEND_CLIENT_FINISHED, `write_client_finished` comes next.
+    pub fn read_handshake_record(
+        &mut self,
+        record: &[u8],
+        root_der: &[u8],
+        now_unix: u64,
+        scratch: &mut [u8],
+    ) -> Result<(), TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures not_connected { self.new.ch.phase ≡ specs.CONNECTED → self.old.ch.phase ≡ specs.CONNECTED }
+    {
+        if self.ch.phase < PHASE_WAIT_SERVER_HELLO || self.ch.phase > PHASE_WAIT_SERVER_FINISHED {
+            return Err(self.ch.state_error());
+        }
+        if scratch.len() < record.len() {
+            return Err(TlsError::OutputTooSmall);
+        }
+        match self.advance(record, root_der, now_unix, scratch) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    fn advance(
+        &mut self,
+        record: &[u8],
+        root_der: &[u8],
+        now_unix: u64,
+        scratch: &mut [u8],
+    ) -> Result<(), TlsError>
+        requires { (specs.WAIT_SERVER_HELLO ≤ self.old.ch.phase) × (self.old.ch.phase ≤ specs.WAIT_SERVER_FINISHED) }
+        ensures forward {
+            (self.old.ch.phase ≤ self.new.ch.phase) × (self.new.ch.phase ≤ specs.SEND_CLIENT_FINISHED)
+        }
+    {
+        match self.ch.read_flight(record, true, scratch) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        'messages: while self.ch.phase <= PHASE_WAIT_SERVER_FINISHED {
+            let m = match self.ch.asm.next() {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let phase = self.ch.phase;
+            let done = if phase == PHASE_WAIT_SERVER_HELLO && m.kind == HS_SERVER_HELLO {
+                self.on_server_hello(m)
+            } else if phase == PHASE_WAIT_ENCRYPTED_EXTENSIONS && m.kind == HS_ENCRYPTED_EXTENSIONS {
+                self.on_encrypted_extensions(m)
+            } else if phase == PHASE_WAIT_CERTIFICATE && m.kind == HS_CERTIFICATE {
+                self.on_certificate(m, root_der, now_unix)
+            } else if phase == PHASE_WAIT_CERTIFICATE_VERIFY && m.kind == HS_CERTIFICATE_VERIFY {
+                self.on_certificate_verify(m)
+            } else if phase == PHASE_WAIT_SERVER_FINISHED && m.kind == HS_FINISHED {
+                self.on_server_finished(m)
+            } else {
+                Err(TlsError::UnexpectedMessage)
+            };
+            match done {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn on_server_hello(&mut self, m: Message) -> Result<(), TlsError>
+        requires {
+            (self.old.ch.phase ≡ specs.WAIT_SERVER_HELLO) × (m.start + 4 ≤ m.end) × (m.end ≤ 16384)
+        }
+        ensures asm_kept { (self.new.ch.asm ≡ self.old.ch.asm) }
+        ensures next {
+            elim result [
+                Ok _ ↦ self.new.ch.phase ≡ specs.WAIT_ENCRYPTED_EXTENSIONS
+              | Err _ ↦ self.new.ch.phase ≡ self.old.ch.phase
+            ]
+        }
+    {
+        // The keys change after this message, so it has to end its record.
+        if !self.ch.asm.is_empty() {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let body = &self.ch.asm.buf[m.start + 4..m.end];
+        let hello = match parse_server_hello(body, &self.session_id, self.offer_hybrid, self.offer_x25519) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        let share = &body[hello.share.start..hello.share.end];
+        let agreed = if hello.group == GROUP_X25519MLKEM768 {
+            hybrid_finish(share, &self.x25519_secret, &self.mlkem_dk)
+        } else {
+            x25519_shared(&self.x25519_secret, &read_32(share, 0))
+        };
+        let mut shared = match agreed {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        self.transcript.update(&self.ch.asm.buf[m.start..m.end]);
+        let mut keys = HandshakeKeys::derive(&shared, &self.transcript.snapshot());
+        shared.wipe();
+        self.wipe_ephemeral();
+        self.ch.tx = protection(&keys.client);
+        self.ch.rx = protection(&keys.server);
+        self.ch.tx_secret = keys.client;
+        self.ch.rx_secret = keys.server;
+        self.master = keys.master;
+        keys.wipe();
+        self.server_random = hello.random;
+        self.ch.phase = PHASE_WAIT_ENCRYPTED_EXTENSIONS;
+        Ok(())
+    }
+
+    fn on_encrypted_extensions(&mut self, m: Message) -> Result<(), TlsError>
+        requires {
+            (self.old.ch.phase ≡ specs.WAIT_ENCRYPTED_EXTENSIONS) × (m.start + 4 ≤ m.end) × (m.end ≤ 16384)
+        }
+        ensures asm_kept { (self.new.ch.asm ≡ self.old.ch.asm) }
+        ensures next {
+            elim result [
+                Ok _ ↦ self.new.ch.phase ≡ specs.WAIT_CERTIFICATE
+              | Err _ ↦ self.new.ch.phase ≡ self.old.ch.phase
+            ]
+        }
+    {
+        match parse_encrypted_extensions(&self.ch.asm.buf[m.start + 4..m.end]) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        self.transcript.update(&self.ch.asm.buf[m.start..m.end]);
+        self.params_ok = true;
+        self.ch.phase = PHASE_WAIT_CERTIFICATE;
+        Ok(())
+    }
+
+    fn on_certificate(&mut self, m: Message, root_der: &[u8], now_unix: u64) -> Result<(), TlsError>
+        requires {
+            (self.old.ch.phase ≡ specs.WAIT_CERTIFICATE) × (m.start + 4 ≤ m.end) × (m.end ≤ 16384)
+        }
+        ensures asm_kept { (self.new.ch.asm ≡ self.old.ch.asm) }
+        ensures next {
+            elim result [
+                Ok _ ↦ self.new.ch.phase ≡ specs.WAIT_CERTIFICATE_VERIFY
+              | Err _ ↦ self.new.ch.phase ≡ self.old.ch.phase
+            ]
+        }
+    {
+        let body = &self.ch.asm.buf[m.start + 4..m.end];
+        let chain = match parse_certificate_message(body) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        let leaf = match verify_server_chain(body, &chain, root_der, now_unix, &self.host[0..self.host_len]) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        self.transcript.update(&self.ch.asm.buf[m.start..m.end]);
+        self.server_key = leaf.public_key;
+        self.not_before = leaf.not_before_abs;
+        self.not_after = leaf.not_after_abs;
+        self.verified_at = now_unix;
+        self.name_ok = true;
+        self.ch.phase = PHASE_WAIT_CERTIFICATE_VERIFY;
+        Ok(())
+    }
+
+    fn on_certificate_verify(&mut self, m: Message) -> Result<(), TlsError>
+        requires {
+            (self.old.ch.phase ≡ specs.WAIT_CERTIFICATE_VERIFY) × (m.start + 4 ≤ m.end) × (m.end ≤ 16384)
+        }
+        ensures asm_kept { (self.new.ch.asm ≡ self.old.ch.asm) }
+        ensures next {
+            elim result [
+                Ok _ ↦ self.new.ch.phase ≡ specs.WAIT_SERVER_FINISHED
+              | Err _ ↦ self.new.ch.phase ≡ self.old.ch.phase
+            ]
+        }
+    {
+        let signature = match parse_certificate_verify(&self.ch.asm.buf[m.start + 4..m.end]) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        let hash = self.transcript.snapshot();
+        let valid = verify_transcript(&self.server_key, true, &hash, &signature);
+        if !valid {
+            return Err(TlsError::DecryptError);
+        }
+        self.transcript.update(&self.ch.asm.buf[m.start..m.end]);
+        self.signature_ok = valid;
+        self.ch.phase = PHASE_WAIT_SERVER_FINISHED;
+        Ok(())
+    }
+
+    fn on_server_finished(&mut self, m: Message) -> Result<(), TlsError>
+        requires {
+            (self.old.ch.phase ≡ specs.WAIT_SERVER_FINISHED) × (m.start + 4 ≤ m.end) × (m.end ≤ 16384)
+        }
+        ensures asm_kept { (self.new.ch.asm ≡ self.old.ch.asm) }
+        ensures next {
+            elim result [
+                Ok _ ↦ self.new.ch.phase ≡ specs.SEND_CLIENT_FINISHED
+              | Err _ ↦ self.new.ch.phase ≡ self.old.ch.phase
+            ]
+        }
+    {
+        if !self.ch.asm.is_empty() {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let received = match parse_finished(&self.ch.asm.buf[m.start + 4..m.end]) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let expected = verify_data(&self.ch.rx_secret, &self.transcript.snapshot());
+        if !check_finished(&expected, &received) {
+            return Err(TlsError::DecryptError);
+        }
+        self.expected = expected;
+        self.received = received;
+        self.transcript.update(&self.ch.asm.buf[m.start..m.end]);
+        let hash = self.transcript.snapshot();
+        self.own_finished = verify_data(&self.ch.tx_secret, &hash);
+        // The sending keys stay those of the handshake until the client's Finished is out.
+        self.ch.tx_secret = client_application_traffic_secret_0(&self.master, &hash);
+        self.ch.rx_secret = server_application_traffic_secret_0(&self.master, &hash);
+        self.ch.rx = protection(&self.ch.rx_secret);
+        zeroize_32(&mut self.master);
+        self.ch.phase = PHASE_SEND_CLIENT_FINISHED;
+        Ok(())
+    }
+
+    /// Writes the client's Finished and connects the session.
+    pub fn write_client_finished(&mut self, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures connects {
+            elim result [
+                Ok n ↦
+                    (self.old.ch.phase ≡ specs.SEND_CLIENT_FINISHED) × (self.new.ch.phase ≡ specs.CONNECTED)
+                    × (n ≤ length out.new)
+              | Err _ ↦ self.new.ch.phase ≡ specs.CONNECTED → self.old.ch.phase ≡ specs.CONNECTED
+            ]
+        }
+        ensures out_len { length out.new ≡ length out.old }
+    {
+        if self.ch.phase != PHASE_SEND_CLIENT_FINISHED {
+            return Err(self.ch.state_error());
+        }
+        if out.len() < CLIENT_FINISHED_LEN {
+            return Err(TlsError::OutputTooSmall);
+        }
+        put(out, 0, &CCS_RECORD);
+        let message = encode_finished(&self.own_finished);
+        match seal(&mut self.ch.tx, &message, out, 6) {
+            Ok(end) => {
+                zeroize_32(&mut self.own_finished);
+                self.ch.tx = protection(&self.ch.tx_secret);
+                self.ch.phase = PHASE_CONNECTED;
+                Ok(end)
+            }
+            Err(e) => {
+                self.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes up to 16384 bytes of application data as one record, after a KeyUpdate if the
+    /// server asked for one. `out` needs `APP_DATA_OVERHEAD` more bytes than the plaintext.
+    pub fn encrypt_app_data(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [ Ok n ↦ (self.old.ch.phase ≡ specs.CONNECTED) × (n ≤ length out.new) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            ¬ (self.old.ch.phase ≡ specs.CONNECTED) → (out.new ≡ out.old) × (self.new.ch.phase ≡ self.old.ch.phase)
+        }
+    {
+        self.ch.encrypt_app_data(plaintext, out)
+    }
+
+    /// Opens one record into `out`, which has to be at least as long. Every error except
+    /// OutputTooSmall, WrongState and Closed ends the session, and all of them zeroize `out`.
+    pub fn decrypt_app_data(&mut self, record: &[u8], out: &mut [u8]) -> Result<Received, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [
+                Ok r ↦ (self.old.ch.phase ≡ specs.CONNECTED) × (r.len ≤ length out.new)
+              | Err _ ↦ specs.AllZero out.new
+            ]
+        }
+        ensures refused { ¬ (self.old.ch.phase ≡ specs.CONNECTED) → self.new.ch.phase ≡ self.old.ch.phase }
+    {
+        self.ch.decrypt_app_data(record, out)
+    }
+
+    /// Moves to the next sending key, and may ask the peer to do the same.
+    pub fn write_key_update(&mut self, request: bool, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [ Ok n ↦ (self.old.ch.phase ≡ specs.CONNECTED) × (n ≤ length out.new) | Err _ ↦ ⊤ ]
+        }
+        ensures refused { ¬ (self.old.ch.phase ≡ specs.CONNECTED) → self.new.ch.phase ≡ self.old.ch.phase }
+    {
+        self.ch.write_key_update(request, out)
+    }
+
+    /// Ends the session and wipes it. The close_notify waits in `take_alert`.
+    pub fn close(&mut self)
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures ended { specs.Ended self.new.ch.phase }
+    {
+        self.wipe_ephemeral();
+        zeroize_32(&mut self.master);
+        self.ch.close();
+    }
+
+    /// Takes the alert record that an ended session still has to send, or 0 bytes.
+    pub fn take_alert(&mut self, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures phase_kept { self.new.ch.phase ≡ self.old.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures fits { elim result [ Ok n ↦ n ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        self.ch.take_alert(out)
+    }
+}
+
+/// The server's own randomness. Every field has to be fresh for each session.
+#[derive(Drop)]
+pub struct ServerEntropy {
+    pub random: [u8; 32],
+    pub x25519_secret: [u8; 32],
+    pub mlkem_seed: [u8; 32],
+}
+
+/// A TLS 1.3 server that authenticates itself with an Ed25519 certificate.
+#[derive(Drop)]
+pub struct ServerSession {
+    ch: Channel,
+    transcript: Transcript,
+    allow_hybrid: bool,
+    allow_x25519: bool,
+    session_id: [u8; 32],
+    session_id_len: usize,
+    server_name: [u8; 255],
+    server_name_len: usize,
+    group: u16,
+    client_share: [u8; 1216],
+    expected: [u8; 32],
+    received: [u8; 32],
+    ghost id_fits: { session_id_len ≤ 32 },
+    ghost name_fits: { server_name_len ≤ 255 },
+    ghost evidence: { specs.ServerEvidence ch.phase expected received },
+}
+
+impl ServerSession {
+    pub fn new(allow_hybrid: bool, allow_x25519: bool) -> ServerSession
+        ensures { result.ch.phase ≡ specs.START }
+    {
+        ServerSession {
+            ch: Channel::new(false),
+            transcript: Transcript::new(),
+            allow_hybrid,
+            allow_x25519,
+            session_id: [0u8; 32],
+            session_id_len: 0,
+            server_name: [0u8; 255],
+            server_name_len: 0,
+            group: 0,
+            client_share: [0u8; 1216],
+            expected: [0u8; 32],
+            received: [0u8; 32],
+        }
+    }
+
+    pub fn phase(&self) -> u8
+        ensures { result ≡ self.now.ch.phase }
+    {
+        self.ch.phase
+    }
+
+    pub fn is_connected(&self) -> bool
+        ensures { result ≡ true → self.now.ch.phase ≡ specs.CONNECTED }
+    {
+        self.ch.phase == PHASE_CONNECTED
+    }
+
+    /// The key exchange group that the server picked.
+    pub fn group(&self) -> u16 {
+        self.group
+    }
+
+    /// Copies the name that the client asked for, which may choose the certificate.
+    pub fn server_name(&self, out: &mut [u8; 255]) -> usize
+        ensures { result ≤ 255 }
+    {
+        *out = self.server_name;
+        self.server_name_len
+    }
+
+    /// Takes in one complete record of the handshake: the ClientHello, or the client's Finished.
+    /// `scratch` has to be at least as long as the record.
+    pub fn read_handshake_record(&mut self, record: &[u8], scratch: &mut [u8]) -> Result<(), TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures after_flight {
+            self.new.ch.phase ≡ specs.CONNECTED
+                → (self.old.ch.phase ≡ 2) ⊎ (self.old.ch.phase ≡ specs.CONNECTED)
+        }
+    {
+        let phase = self.ch.phase;
+        if phase != PHASE_START && phase != PHASE_WAIT_CLIENT_FINISHED {
+            return Err(self.ch.state_error());
+        }
+        if scratch.len() < record.len() {
+            return Err(TlsError::OutputTooSmall);
+        }
+        match self.advance(record, scratch) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.ch.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    fn advance(&mut self, record: &[u8], scratch: &mut [u8]) -> Result<(), TlsError>
+        requires { (self.old.ch.phase ≡ specs.START) ⊎ (self.old.ch.phase ≡ 2) }
+        ensures forward {
+            (self.old.ch.phase ≤ self.new.ch.phase) × (self.new.ch.phase ≤ specs.CONNECTED)
+            × (self.new.ch.phase ≡ specs.CONNECTED → self.old.ch.phase ≡ 2)
+        }
+    {
+        let started = self.ch.phase == PHASE_WAIT_CLIENT_FINISHED;
+        match self.ch.read_flight(record, started, scratch) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let m = match self.ch.asm.next() {
+            Ok(Some(m)) => m,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // The client waits for an answer, or changes its keys, after each of its messages.
+        if !self.ch.asm.is_empty() {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        if !started && m.kind == HS_CLIENT_HELLO {
+            return self.on_client_hello(m);
+        }
+        if started && m.kind == HS_FINISHED {
+            return self.on_client_finished(m);
+        }
+        Err(TlsError::UnexpectedMessage)
+    }
+
+    fn on_client_hello(&mut self, m: Message) -> Result<(), TlsError>
+        requires { (self.old.ch.phase ≡ specs.START) × (m.start + 4 ≤ m.end) × (m.end ≤ 16384) }
+        ensures next {
+            elim result [ Ok _ ↦ self.new.ch.phase ≡ 1 | Err _ ↦ self.new.ch.phase ≡ self.old.ch.phase ]
+        }
+    {
+        let body = &self.ch.asm.buf[m.start + 4..m.end];
+        let hello = match parse_client_hello(body) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        let name = &body[hello.server_name.start..hello.server_name.end];
+        if name.len() > 255 {
+            return Err(TlsError::DecodeError);
+        }
+        let group = match select_group(&hello, self.allow_hybrid, self.allow_x25519) {
+            Ok(g) => g,
+            Err(e) => return Err(e),
+        };
+        if group == GROUP_X25519MLKEM768 {
+            put(&mut self.client_share, 0, &body[hello.hybrid_at..hello.hybrid_at + 1216]);
+        } else {
+            put(&mut self.client_share, 0, &body[hello.x25519_at..hello.x25519_at + 32]);
+        }
+        put(&mut self.server_name, 0, name);
+        self.server_name_len = name.len();
+        self.group = group;
+        self.session_id = hello.session_id;
+        self.session_id_len = hello.session_id_len;
+        self.transcript.update(&self.ch.asm.buf[m.start..m.end]);
+        self.ch.phase = PHASE_SEND_SERVER_FLIGHT;
+        Ok(())
+    }
+
+    fn on_client_finished(&mut self, m: Message) -> Result<(), TlsError>
+        requires { (self.old.ch.phase ≡ 2) × (m.start + 4 ≤ m.end) × (m.end ≤ 16384) }
+        ensures next {
+            elim result [
+                Ok _ ↦ self.new.ch.phase ≡ specs.CONNECTED
+              | Err _ ↦ self.new.ch.phase ≡ self.old.ch.phase
+            ]
+        }
+    {
+        let received = match parse_finished(&self.ch.asm.buf[m.start + 4..m.end]) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        if !check_finished(&self.expected, &received) {
+            return Err(TlsError::DecryptError);
+        }
+        self.received = received;
+        self.ch.rx = protection(&self.ch.rx_secret);
+        self.ch.phase = PHASE_CONNECTED;
+        Ok(())
+    }
+
+    /// Writes ServerHello to Finished. `leaf` and `intermediate` are DER certificates of at most
+    /// 8000 bytes, the second one may be empty, and `signing_seed` belongs to the leaf. `out`
+    /// needs `SERVER_FLIGHT_OVERHEAD` more bytes than both certificates.
+    pub fn write_server_flight(
+        &mut self,
+        leaf: &[u8],
+        intermediate: &[u8],
+        signing_seed: &[u8; 32],
+        entropy: &ServerEntropy,
+        out: &mut [u8],
+    ) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures not_connected { self.new.ch.phase ≡ specs.CONNECTED → self.old.ch.phase ≡ specs.CONNECTED }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures fits { elim result [ Ok n ↦ n ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        if self.ch.phase != PHASE_SEND_SERVER_FLIGHT {
+            return Err(self.ch.state_error());
+        }
+        if leaf.len() == 0 || leaf.len() > 8000 || intermediate.len() > 8000 {
+            return Err(TlsError::InternalError);
+        }
+        if out.len() < leaf.len() + intermediate.len() + SERVER_FLIGHT_OVERHEAD {
+            return Err(TlsError::OutputTooSmall);
+        }
+        let written = match self.send_hello(entropy, out) {
+            Ok((pos, mut keys)) => {
+                let done = self.send_authentication(leaf, intermediate, signing_seed, &keys, out, pos);
+                keys.wipe();
+                done
+            }
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(n) => {
+                self.ch.phase = PHASE_WAIT_CLIENT_FINISHED;
+                Ok(n)
+            }
+            Err(e) => {
+                self.ch.fail(e);
+                Err(e)
+            }
+        }
+    }
+
+    /// The key exchange, the ServerHello record and the compatibility ChangeCipherSpec.
+    fn send_hello(&mut self, entropy: &ServerEntropy, out: &mut [u8]) -> Result<(usize, HandshakeKeys), TlsError>
+        requires { 1500 ≤ length out.old }
+        ensures phase_kept { self.new.ch.phase ≡ self.old.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures inside { elim result [ Ok r ↦ r.0 ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        let public = public_key(&entropy.x25519_secret);
+        let mut share = [0u8; 1120];
+        let mut share_len: usize = 32;
+        let agreed = if self.group == GROUP_X25519MLKEM768 {
+            share_len = 1120;
+            hybrid_respond(&self.client_share, &entropy.x25519_secret, &public, &entropy.mlkem_seed, &mut share)
+        } else {
+            put(&mut share, 0, &public);
+            x25519_shared(&entropy.x25519_secret, &read_32(&self.client_share, 0))
+        };
+        let mut shared = match agreed {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        let mut hello = [0u8; 1210];
+        let n = write_server_hello(
+            &entropy.random,
+            &self.session_id[0..self.session_id_len],
+            self.group,
+            &share[0..share_len],
+            &mut hello,
+        );
+        self.transcript.update(&hello[0..n]);
+        let keys = HandshakeKeys::derive(&shared, &self.transcript.snapshot());
+        shared.wipe();
+        let mut pos = match write_plaintext(CT_HANDSHAKE, VERSION_TLS12, &hello[0..n], out) {
+            Ok(n) => n,
+            Err(e) => return Err(record_error(e)),
+        };
+        if self.session_id_len > 0 {
+            put(out, pos, &CCS_RECORD);
+            pos += 6;
+        }
+        Ok((pos, keys))
+    }
+
+    /// EncryptedExtensions to Finished, and the application keys.
+    fn send_authentication(
+        &mut self,
+        leaf: &[u8],
+        intermediate: &[u8],
+        signing_seed: &[u8; 32],
+        keys: &HandshakeKeys,
+        out: &mut [u8],
+        start: usize,
+    ) -> Result<usize, TlsError>
+        requires { (start ≤ length out.old) × (self.old.ch.phase ≡ 1) }
+        ensures phase_kept { self.new.ch.phase ≡ self.old.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures inside { elim result [ Ok n ↦ n ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        self.ch.tx = protection(&keys.server);
+        self.transcript.update(&EMPTY_ENCRYPTED_EXTENSIONS);
+        let mut pos = match seal(&mut self.ch.tx, &EMPTY_ENCRYPTED_EXTENSIONS, out, start) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        // The ClientHello is used up, so its buffer can hold the Certificate message.
+        let n = match write_certificate(leaf, intermediate, &mut self.ch.asm.buf) {
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        self.transcript.update(&self.ch.asm.buf[0..n]);
+        pos = match seal(&mut self.ch.tx, &self.ch.asm.buf[0..n], out, pos) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let signature = sign_transcript(signing_seed, true, &self.transcript.snapshot());
+        let verify = encode_certificate_verify(&signature);
+        self.transcript.update(&verify);
+        pos = match seal(&mut self.ch.tx, &verify, out, pos) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let finished = encode_finished(&verify_data(&keys.server, &self.transcript.snapshot()));
+        self.transcript.update(&finished);
+        pos = match seal(&mut self.ch.tx, &finished, out, pos) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let hash = self.transcript.snapshot();
+        self.expected = verify_data(&keys.client, &hash);
+        self.ch.rx = protection(&keys.client);
+        self.ch.rx_secret = client_application_traffic_secret_0(&keys.master, &hash);
+        self.ch.tx_secret = server_application_traffic_secret_0(&keys.master, &hash);
+        self.ch.tx = protection(&self.ch.tx_secret);
+        Ok(pos)
+    }
+
+    /// Writes up to 16384 bytes of application data as one record, after a KeyUpdate if the
+    /// client asked for one. `out` needs `APP_DATA_OVERHEAD` more bytes than the plaintext.
+    pub fn encrypt_app_data(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [ Ok n ↦ (self.old.ch.phase ≡ specs.CONNECTED) × (n ≤ length out.new) | Err _ ↦ ⊤ ]
+        }
+        ensures refused {
+            ¬ (self.old.ch.phase ≡ specs.CONNECTED) → (out.new ≡ out.old) × (self.new.ch.phase ≡ self.old.ch.phase)
+        }
+    {
+        self.ch.encrypt_app_data(plaintext, out)
+    }
+
+    /// Opens one record into `out`, which has to be at least as long. Every error except
+    /// OutputTooSmall, WrongState and Closed ends the session, and all of them zeroize `out`.
+    pub fn decrypt_app_data(&mut self, record: &[u8], out: &mut [u8]) -> Result<Received, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [
+                Ok r ↦ (self.old.ch.phase ≡ specs.CONNECTED) × (r.len ≤ length out.new)
+              | Err _ ↦ specs.AllZero out.new
+            ]
+        }
+        ensures refused { ¬ (self.old.ch.phase ≡ specs.CONNECTED) → self.new.ch.phase ≡ self.old.ch.phase }
+    {
+        self.ch.decrypt_app_data(record, out)
+    }
+
+    /// Moves to the next sending key, and may ask the peer to do the same.
+    pub fn write_key_update(&mut self, request: bool, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures only_connected {
+            elim result [ Ok n ↦ (self.old.ch.phase ≡ specs.CONNECTED) × (n ≤ length out.new) | Err _ ↦ ⊤ ]
+        }
+        ensures refused { ¬ (self.old.ch.phase ≡ specs.CONNECTED) → self.new.ch.phase ≡ self.old.ch.phase }
+    {
+        self.ch.write_key_update(request, out)
+    }
+
+    /// Ends the session and wipes it. The close_notify waits in `take_alert`.
+    pub fn close(&mut self)
+        ensures step { specs.Step self.old.ch.phase self.new.ch.phase }
+        ensures ended { specs.Ended self.new.ch.phase }
+    {
+        self.ch.close();
+    }
+
+    /// Takes the alert record that an ended session still has to send, or 0 bytes.
+    pub fn take_alert(&mut self, out: &mut [u8]) -> Result<usize, TlsError>
+        ensures phase_kept { self.new.ch.phase ≡ self.old.ch.phase }
+        ensures out_len { length out.new ≡ length out.old }
+        ensures fits { elim result [ Ok n ↦ n ≤ length out.new | Err _ ↦ ⊤ ] }
+    {
+        self.ch.take_alert(out)
+    }
+}
+
+#[test]
+#[partial]
+fn test_assembler_joins_and_splits() {
+    // Two messages of 5 and 4 body bytes, pushed one byte at a time.
+    let stream = [1, 0, 0, 5, 9, 8, 7, 6, 5, 2, 0, 0, 4, 4, 3, 2, 1];
+    let mut asm = Assembler::new();
+    let mut seen = 0;
+    let mut i = 0;
+    while i < 17 {
+        assert!(asm.push(&stream[i..i + 1]).is_ok());
+        match asm.next() {
+            Ok(Some(m)) => {
+                assert!(m.kind == if seen == 0 { 1 } else { 2 });
+                assert!(m.end - m.start == if seen == 0 { 9 } else { 8 });
+                assert!(asm.is_empty());
+                seen = if seen == 0 { 1 } else { 2 };
+            }
+            Ok(None) => {}
+            Err(_) => assert!(false),
+        }
+        i += 1;
+    }
+    assert!(seen == 2);
+    // A partial second message moves to the front of the buffer on the next push.
+    assert!(asm.push(&stream[0..12]).is_ok());
+    assert!(asm.next().is_ok());
+    assert!(asm.pos == 9);
+    assert!(asm.push(&stream[12..17]).is_ok());
+    assert!(asm.pos == 0);
+    assert!(asm.len == 8);
+    match asm.next() {
+        Ok(Some(m)) => assert!(asm.buf[m.start..m.end] == stream[9..17]),
+        _ => assert!(false),
+    }
+    // A message that can't fit is refused as soon as its header is there.
+    assert!(asm.push(&[1, 0, 64, 0]).is_ok());
+    assert!(asm.next().err() == Some(TlsError::DecodeError));
+}
+
+#[test]
+#[partial]
+fn test_record_length() {
+    assert!(record_length(&[22, 3, 3, 0]) == Ok(None));
+    assert!(record_length(&[22, 3, 3, 1, 2, 0]) == Ok(Some(263)));
+    assert!(record_length(&[99, 3, 3, 1, 2]).is_err());
+    assert!(record_length(&[23, 3, 3, 0x41, 1]) == Err(TlsError::RecordOverflow));
+}
+
+#[test]
+#[partial]
+fn test_ended_client_is_wiped() {
+    let entropy = ClientEntropy {
+        random: [1u8; 32],
+        session_id: [2u8; 32],
+        x25519_secret: [3u8; 32],
+        mlkem_d: [4u8; 32],
+        mlkem_z: [5u8; 32],
+    };
+    let mut out = [0u8; 1635];
+    match ClientSession::new(b"example.com", true, true, &entropy) {
+        Ok(mut c) => {
+            assert!(c.write_client_hello(&mut out[0..100]).err() == Some(TlsError::OutputTooSmall));
+            assert!(c.phase() == PHASE_START);
+            assert!(c.write_client_hello(&mut out).is_ok());
+            assert!(c.read_handshake_record(&[22, 3, 3, 0, 1, 0], &[], 0, &mut out).is_ok());
+            c.close();
+            assert!(c.x25519_secret == [0u8; 32]);
+            assert!(c.mlkem_dk == [0u8; 2400]);
+            assert!(c.ch.asm.buf == [0u8; 16384]);
+            assert!(c.take_alert(&mut out) == Ok(7));
+            assert!(c.read_handshake_record(&[22, 3, 3, 0, 1, 0], &[], 0, &mut out).err() == Some(TlsError::Closed));
+        }
+        Err(_) => assert!(false),
+    }
+    assert!(ClientSession::new(b"", true, true, &entropy).is_err());
+    assert!(ClientSession::new(b"example.com", false, false, &entropy).is_err());
+}

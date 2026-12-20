@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from Rattle.tls_session.crate.given use
+    impl-Assembler-push-given, impl-Channel-post_handshake-given, impl-ClientSession-advance-given
+from Rattle.tls_session.contracts {𝓁} use
+    Channel-invariant-as-written, ClientSession-invariant-as-written
+from std.Path use ◌≡◌
+
+abbrev pub impl-Assembler-push : impl-Assembler-push-given {𝓁, _}
+impl-Assembler-push = record {
+  shift = λ now.
+      (now.i ≤ now.rest) × (now.from + now.rest ≤ 16384)
+      × (now.self.old.pos ≡ now.args.self.old.pos) × (now.self.old.len ≡ now.args.self.old.len);
+  shift-measure = λ now. now.rest - now.i;
+}
+
+abbrev pub impl-Channel-post_handshake : impl-Channel-post_handshake-given {𝓁, _}
+impl-Channel-post_handshake = record {
+  messages = λ now. now.self.old.phase ≡ now.args.self.old.phase;
+  messages-measure = λ now. now.self.asm.len - now.self.asm.pos;
+}
+
+abbrev pub impl-ClientSession-advance : impl-ClientSession-advance-given {𝓁, _}
+impl-ClientSession-advance = record {
+  messages = λ now.
+      (now.args.self.old.ch.phase ≤ now.self.old.ch.phase) × (1 ≤ now.self.old.ch.phase)
+      × (now.self.old.ch.phase ≤ 6)
+      × Channel-invariant-as-written now.self.old.ch
+      × ClientSession-invariant-as-written now.self.old;
+  messages-measure = λ now. now.self.ch.asm.len - now.self.ch.asm.pos;
+}
