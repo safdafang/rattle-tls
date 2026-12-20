@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.tls_keyschedule.crate.given use
+    impl-Transcript-snapshot-given, impl-Transcript-update-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub impl-Transcript-update {𝓁} : impl-Transcript-update-given {𝓁, _}
+impl-Transcript-update = record {
+  blocks = λ now. (now.pos ≤ now.len) × (length now.self.old.buf ≡ 64);
+  blocks-measure = λ now. now.len - now.pos;
+}
+
+abbrev pub impl-Transcript-snapshot {𝓁} : impl-Transcript-snapshot-given {𝓁, _}
+impl-Transcript-snapshot = record {
+  emit = λ now. (now.w ≤ 8) × (length now.out ≡ 32);
+  emit-measure = λ now. 8 - now.w;
+}

@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌/◌, ◌%◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.tls_keyschedule.crate.needs use encode_hkdf_label-returns-clause-exact-goal
+from Rattle.tls_keyschedule.specs use hkdf_label
+from Rattle.tls_record.specs use four_parts, spliced
+from native.List use elements, length, lengths, take
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+pub encode_hkdf_label-returns-clause-exact {𝓁} : encode_hkdf_label-returns-clause-exact-goal {𝓁}
+encode_hkdf_label-returns-clause-exact known =
+    let label = known.args.label.now in
+    let context = known.args.context.now in
+    let l = known.len.result in
+    let c = known.len-2.result in
+    let e = known.label_end.result in
+    let head = [ known.args.out_len / 256, known.args.out_len % 256, 6 + l, 116, 108, 115, 49, 51, 32 ] in
+    let total = e + 1 + known.len-4.result in
+    let written : known.args.out.new
+        ≡ spliced (spliced (spliced (spliced known.args.out.old 0 head) 9 label) e [ c ]) (e + 1) context =
+        known.put-4.ensures.value
+        ∙ ap (λ x. spliced x (e + 1) context)
+            (known.put-3.ensures.value
+            ∙ ap (λ x. spliced x e [ c ])
+                (known.put-2.ensures.value ∙ ap (λ x. spliced x 9 label) known.put.ensures.value)) in
+    ap (take total) written
+    ∙ four_parts known.args.out.old head label [ c ] context 9 e (e + 1) total refl
+        (known.label_end.is ∙ ap (λ n. 9 + n) known.len-3.ensures.value) refl
+        (ap (λ n. e + 1 + n) known.len-4.ensures.value)
+    ∙ ap (λ n. [ known.args.out_len / 256, known.args.out_len % 256, 6 + n, 116, 108, 115, 49, 51, 32 ]
+            ++ (label ++ ([ c ] ++ context))) known.len.ensures.value
+    ∙ ap (λ n. [ known.args.out_len / 256, known.args.out_len % 256, 6 + length label, 116, 108, 115, 49, 51, 32 ]
+            ++ (label ++ ([ n ] ++ context))) known.len-2.ensures.value

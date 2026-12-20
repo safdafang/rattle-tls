@@ -1,0 +1,44 @@
+-- Formal specifications and theorems for the RFC 8446 Section 7 key schedule.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+pub from Rattle.crypto_ct.specs use AllZero, BytesEq
+from native.List use length, lengths
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub HASH_LEN : ℕ
+HASH_LEN = 32
+
+-- The longest label and context that this library passes to HKDF-Expand-Label.
+abbrev pub MAX_LABEL_LEN : ℕ
+MAX_LABEL_LEN = 12
+
+abbrev pub MAX_CONTEXT_LEN : ℕ
+MAX_CONTEXT_LEN = 32
+
+abbrev pub MAX_HKDF_LABEL_LEN : ℕ
+MAX_HKDF_LABEL_LEN = 54
+
+-- The six bytes of "tls13 ".
+abbrev pub label_prefix : List ℕ
+label_prefix = [ 116, 108, 115, 49, 51, 32 ]
+
+-- RFC 8446 Section 7.1:
+-- struct { uint16 length; opaque label<7..255> = "tls13 " + Label; opaque context<0..255>; } HkdfLabel;
+abbrev pub hkdf_label : ℕ → List ℕ → List ℕ → List ℕ
+hkdf_label out_len label context =
+    [ out_len / 256, out_len % 256, 6 + length label ]
+    ++ (label_prefix ++ (label ++ (length context ∷ context)))
+
+-- HkdfLabelWellFormed: the encoding has exactly the length that its fields add up to.
+pub hkdf_label_length : (out_len : ℕ) (label context : List ℕ)
+    → length (hkdf_label out_len label context) ≡ 2 + 1 + 6 + length label + 1 + length context
+hkdf_label_length out_len label context = grind lengths
+
+-- Within the caller's limits no length byte or two-byte length can overflow.
+pub hkdf_label_fits : (out_len : ℕ) (label context : List ℕ)
+    → out_len ≤ 8160 → length label ≤ MAX_LABEL_LEN → length context ≤ MAX_CONTEXT_LEN
+    → (out_len / 256 < 256) × (6 + length label < 256) × (length context < 256)
+        × (length (hkdf_label out_len label context) ≤ MAX_HKDF_LABEL_LEN)
+hkdf_label_fits out_len label context ho hl hc =
+    (omega, omega, omega, omega (hkdf_label_length out_len label context))

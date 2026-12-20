@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "tls_keyschedule",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//ct:crypto_ct",
+        "@rattle_crypto//hkdf:crypto_hkdf",
+        "@rattle_crypto//hmac:crypto_hmac",
+        "@rattle_crypto//sha256:crypto_sha256",
+        "//record:tls_record",
+    ],
+)
+
+rattle_test(
+    name = "tls_keyschedule_test",
+    size = "small",
+    crate = ":tls_keyschedule",
+)

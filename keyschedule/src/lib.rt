@@ -1,0 +1,315 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! RFC 8446 Section 7 key schedule and running transcript hash for TLS_CHACHA20_POLY1305_SHA256.
+
+ghost { from native.List use drop, length, take };
+ghost { from std.Bool use false, true };
+
+use crypto_ct::{ct_eq_32, zeroize, zeroize_32};
+use crypto_hkdf::{expand, extract};
+use crypto_hmac::mac;
+use crypto_sha256::compress_slice;
+use tls_record::put;
+
+pub const HASH_LEN: usize = 32;
+pub const KEY_LEN: usize = 32;
+pub const IV_LEN: usize = 12;
+pub const MAX_LABEL_LEN: usize = 12;
+pub const MAX_CONTEXT_LEN: usize = 32;
+pub const MAX_HKDF_LABEL_LEN: usize = 54;
+
+/// SHA-256 of the empty string, the context of `Derive-Secret(secret, label, "")`.
+pub const EMPTY_HASH: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
+/// Encodes the `HkdfLabel` structure and returns its length.
+pub fn encode_hkdf_label(out_len: usize, label: &[u8], context: &[u8], out: &mut [u8; 54]) -> usize
+    requires {
+        (out_len ≤ 8160) × (length label.now ≤ specs.MAX_LABEL_LEN)
+        × (length context.now ≤ specs.MAX_CONTEXT_LEN)
+    }
+    ensures size { result ≡ 2 + 1 + 6 + length label.now + 1 + length context.now }
+    ensures fits { result ≤ specs.MAX_HKDF_LABEL_LEN }
+    ensures exact { take result out.new ≡ specs.hkdf_label out_len label.now context.now }
+{
+    let head = [
+        (out_len / 256) as u8,
+        (out_len % 256) as u8,
+        (6 + label.len()) as u8,
+        b't',
+        b'l',
+        b's',
+        b'1',
+        b'3',
+        b' ',
+    ];
+    let context_len = [context.len() as u8];
+    let label_end = 9 + label.len();
+    put(out, 0, &head);
+    put(out, 9, label);
+    put(out, label_end, &context_len);
+    put(out, label_end + 1, context);
+    label_end + 1 + context.len()
+}
+
+/// RFC 8446 Section 7.1 `HKDF-Expand-Label(Secret, Label, Context, out.len())`.
+pub fn hkdf_expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], out: &mut [u8])
+    requires {
+        (length out.old ≤ 8160) × (length label.now ≤ specs.MAX_LABEL_LEN)
+        × (length context.now ≤ specs.MAX_CONTEXT_LEN)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let mut info = [0u8; 54];
+    let len = encode_hkdf_label(out.len(), label, context, &mut info);
+    expand(secret, &info[0..len], out);
+}
+
+/// `Derive-Secret(Secret, Label, Messages)`, given the hash of `Messages`.
+pub fn derive_secret(secret: &[u8; 32], label: &[u8], transcript_hash: &[u8; 32]) -> [u8; 32]
+    requires { length label.now ≤ specs.MAX_LABEL_LEN }
+{
+    let mut out = [0u8; 32];
+    hkdf_expand_label(secret, label, transcript_hash, &mut out);
+    out
+}
+
+/// The Early Secret of a handshake without a pre-shared key.
+pub fn early_secret() -> [u8; 32] {
+    let zeros = [0u8; 32];
+    extract(&zeros, &zeros)
+}
+
+/// The Handshake Secret, from the (EC)DHE or hybrid shared secret.
+pub fn handshake_secret(early: &[u8; 32], shared: &[u8]) -> [u8; 32] {
+    let mut salt = derive_secret(early, b"derived", &EMPTY_HASH);
+    let out = extract(&salt, shared);
+    zeroize_32(&mut salt);
+    out
+}
+
+pub fn master_secret(handshake: &[u8; 32]) -> [u8; 32] {
+    let mut salt = derive_secret(handshake, b"derived", &EMPTY_HASH);
+    let zeros = [0u8; 32];
+    let out = extract(&salt, &zeros);
+    zeroize_32(&mut salt);
+    out
+}
+
+/// `hello_hash` covers ClientHello to ServerHello.
+pub fn client_handshake_traffic_secret(handshake: &[u8; 32], hello_hash: &[u8; 32]) -> [u8; 32] {
+    derive_secret(handshake, b"c hs traffic", hello_hash)
+}
+
+pub fn server_handshake_traffic_secret(handshake: &[u8; 32], hello_hash: &[u8; 32]) -> [u8; 32] {
+    derive_secret(handshake, b"s hs traffic", hello_hash)
+}
+
+/// `finished_hash` covers ClientHello to the server's Finished.
+pub fn client_application_traffic_secret_0(master: &[u8; 32], finished_hash: &[u8; 32]) -> [u8; 32] {
+    derive_secret(master, b"c ap traffic", finished_hash)
+}
+
+pub fn server_application_traffic_secret_0(master: &[u8; 32], finished_hash: &[u8; 32]) -> [u8; 32] {
+    derive_secret(master, b"s ap traffic", finished_hash)
+}
+
+pub fn finished_key(base_key: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    hkdf_expand_label(base_key, b"finished", &[], &mut out);
+    out
+}
+
+/// The `verify_data` of a Finished message.
+pub fn verify_data(base_key: &[u8; 32], transcript_hash: &[u8; 32]) -> [u8; 32] {
+    let mut key = finished_key(base_key);
+    let out = mac(&key, transcript_hash);
+    zeroize_32(&mut key);
+    out
+}
+
+/// Compares a received Finished with the expected one in constant time.
+pub fn check_finished(expected: &[u8; 32], received: &[u8; 32]) -> bool
+    ensures accepted { result ≡ true → specs.BytesEq expected.now received.now }
+    ensures rejected { specs.BytesEq expected.now received.now → result ≡ true }
+{
+    ct_eq_32(expected, received)
+}
+
+/// Record protection key and IV of one direction.
+#[derive(Drop)]
+pub struct TrafficKeys {
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+}
+
+impl TrafficKeys {
+    pub fn wipe(&mut self)
+        ensures { specs.AllZero self.new.key × specs.AllZero self.new.iv }
+    {
+        zeroize_32(&mut self.key);
+        zeroize(self.iv.as_mut_slice());
+    }
+}
+
+/// RFC 8446 Section 7.3 traffic keys.
+pub fn traffic_keys(secret: &[u8; 32]) -> TrafficKeys {
+    let mut key = [0u8; 32];
+    let mut iv = [0u8; 12];
+    hkdf_expand_label(secret, b"key", &[], &mut key);
+    hkdf_expand_label(secret, b"iv", &[], &mut iv);
+    TrafficKeys { key, iv }
+}
+
+/// RFC 8446 Section 7.2: replaces an application traffic secret with the next generation.
+pub fn update_traffic_secret(secret: &mut [u8; 32]) {
+    let mut next = [0u8; 32];
+    hkdf_expand_label(secret, b"traffic upd", &[], &mut next);
+    *secret = next;
+    zeroize_32(&mut next);
+}
+
+/// Running SHA-256 over the handshake messages. `snapshot` hashes what was absorbed so far
+/// and leaves the state usable, which the one-shot hasher of rattle-crypto can't do.
+#[derive(Drop)]
+pub struct Transcript {
+    state: [u32; 8],
+    buf: [u8; 64],
+    pub buf_len: usize,
+    total_bytes: u64,
+    ghost partial_block: { buf_len < 64 },
+}
+
+impl Transcript {
+    pub fn new() -> Transcript {
+        Transcript { state: SHA256_IV, buf: [0u8; 64], buf_len: 0, total_bytes: 0 }
+    }
+
+    /// Absorbs one complete handshake message, header included.
+    pub fn update(&mut self, data: &[u8]) {
+        let len = data.len();
+        let held = self.buf_len;
+        self.total_bytes = self.total_bytes.wrapping_add(len as u64);
+        let room = 64 - held;
+        if len < room {
+            put(&mut self.buf, held, data);
+            self.buf_len = held + len;
+            return;
+        }
+        put(&mut self.buf, held, &data[0..room]);
+        compress_slice(&mut self.state, &self.buf, 0);
+        let mut pos = room;
+        'blocks: while len - pos >= 64 {
+            compress_slice(&mut self.state, data, pos);
+            pos += 64;
+        }
+        put(&mut self.buf, 0, &data[pos..len]);
+        self.buf_len = len - pos;
+    }
+
+    /// Returns `Transcript-Hash` of everything absorbed so far.
+    pub fn snapshot(&self) -> [u8; 32] {
+        let mut state = self.state;
+        let mut tail = [0u8; 128];
+        let held = self.buf_len;
+        put(&mut tail, 0, &self.buf[0..held]);
+        tail[held] = 0x80;
+        let end: usize = if held < 56 { 64 } else { 128 };
+        let bits = self.total_bytes.wrapping_mul(8).to_be_bytes();
+        put(&mut tail, end - 8, &bits);
+        compress_slice(&mut state, &tail, 0);
+        if end == 128 {
+            compress_slice(&mut state, &tail, 64);
+        }
+        let mut out = [0u8; 32];
+        let mut w: usize = 0;
+        'emit: while w < 8 {
+            put(&mut out, w * 4, &state[w].to_be_bytes());
+            w += 1;
+        }
+        out
+    }
+}
+
+/// Hashes one message without keeping any state.
+pub fn transcript_hash(data: &[u8]) -> [u8; 32] {
+    let mut t = Transcript::new();
+    t.update(data);
+    t.snapshot()
+}
+
+#[test]
+#[partial]
+fn test_hkdf_label_encoding() {
+    let mut out = [0u8; 54];
+    let n = encode_hkdf_label(16, b"key", &[], &mut out);
+    assert!(n == 13);
+    assert!(out[0..13] == [0x00, 0x10, 0x09, 0x74, 0x6c, 0x73, 0x31, 0x33, 0x20, 0x6b, 0x65, 0x79, 0x00]);
+}
+
+#[test]
+#[partial]
+fn test_transcript_matches_one_shot_hash() {
+    assert!(Transcript::new().snapshot() == EMPTY_HASH);
+    let mut data = [0u8; 300];
+    let mut i: usize = 0;
+    while i < 300 {
+        data[i] = (i % 251) as u8;
+        i += 1;
+    }
+    let mut n: usize = 0;
+    while n <= 300 {
+        let mut t = Transcript::new();
+        let cut = n / 3;
+        t.update(&data[0..cut]);
+        let before = t.snapshot();
+        assert!(before == crypto_sha256::digest(&data[0..cut]));
+        t.update(&data[cut..n]);
+        assert!(t.snapshot() == crypto_sha256::digest(&data[0..n]));
+        n += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn test_rfc8448_simple_handshake() {
+    // RFC 8448 Section 3
+    let early = early_secret();
+    assert!(early == [
+        0x33, 0xad, 0x0a, 0x1c, 0x60, 0x7e, 0xc0, 0x3b, 0x09, 0xe6, 0xcd, 0x98, 0x93, 0x68, 0x0c, 0xe2,
+        0x10, 0xad, 0xf3, 0x00, 0xaa, 0x1f, 0x26, 0x60, 0xe1, 0xb2, 0x2e, 0x10, 0xf1, 0x70, 0xf9, 0x2a,
+    ]);
+    let shared = [
+        0x8b, 0xd4, 0x05, 0x4f, 0xb5, 0x5b, 0x9d, 0x63, 0xfd, 0xfb, 0xac, 0xf9, 0xf0, 0x4b, 0x9f, 0x0d,
+        0x35, 0xe6, 0xd6, 0x3f, 0x53, 0x75, 0x63, 0xef, 0xd4, 0x62, 0x72, 0x90, 0x0f, 0x89, 0x49, 0x2d,
+    ];
+    let hs = handshake_secret(&early, &shared);
+    assert!(hs == [
+        0x1d, 0xc8, 0x26, 0xe9, 0x36, 0x06, 0xaa, 0x6f, 0xdc, 0x0a, 0xad, 0xc1, 0x2f, 0x74, 0x1b, 0x01,
+        0x04, 0x6a, 0xa6, 0xb9, 0x9f, 0x69, 0x1e, 0xd2, 0x21, 0xa9, 0xf0, 0xca, 0x04, 0x3f, 0xbe, 0xac,
+    ]);
+    let hello_hash = [
+        0x86, 0x0c, 0x06, 0xed, 0xc0, 0x78, 0x58, 0xee, 0x8e, 0x78, 0xf0, 0xe7, 0x42, 0x8c, 0x58, 0xed,
+        0xd6, 0xb4, 0x3f, 0x2c, 0xa3, 0xe6, 0xe9, 0x5f, 0x02, 0xed, 0x06, 0x3c, 0xf0, 0xe1, 0xca, 0xd8,
+    ];
+    assert!(client_handshake_traffic_secret(&hs, &hello_hash) == [
+        0xb3, 0xed, 0xdb, 0x12, 0x6e, 0x06, 0x7f, 0x35, 0xa7, 0x80, 0xb3, 0xab, 0xf4, 0x5e, 0x2d, 0x8f,
+        0x3b, 0x1a, 0x95, 0x07, 0x38, 0xf5, 0x2e, 0x96, 0x00, 0x74, 0x6a, 0x0e, 0x27, 0xa5, 0x5a, 0x21,
+    ]);
+    assert!(server_handshake_traffic_secret(&hs, &hello_hash) == [
+        0xb6, 0x7b, 0x7d, 0x69, 0x0c, 0xc1, 0x6c, 0x4e, 0x75, 0xe5, 0x42, 0x13, 0xcb, 0x2d, 0x37, 0xb4,
+        0xe9, 0xc9, 0x12, 0xbc, 0xde, 0xd9, 0x10, 0x5d, 0x42, 0xbe, 0xfd, 0x59, 0xd3, 0x91, 0xad, 0x38,
+    ]);
+    assert!(master_secret(&hs) == [
+        0x18, 0xdf, 0x06, 0x84, 0x3d, 0x13, 0xa0, 0x8b, 0xf2, 0xa4, 0x49, 0x84, 0x4c, 0x5f, 0x8a, 0x47,
+        0x80, 0x01, 0xbc, 0x4d, 0x4c, 0x62, 0x79, 0x84, 0xd5, 0xa4, 0x1d, 0xa8, 0xd0, 0x40, 0x29, 0x19,
+    ]);
+}
