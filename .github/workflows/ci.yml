@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check proof hygiene
+        run: |
+          if grep -rnE "proved\s*=\s*False|\bunproved\s*=" --include="BUILD.bazel" .; then
+            echo "Found unproved target or module"
+            exit 1
+          fi
+          if grep -rnE "^\s*axiom\s+" --include="*.antt" .; then
+            echo "Found AnTT axiom"
+            exit 1
+          fi
+          if grep -rnE "(^|[[:space:]])\?([[:space:]]|$)" --include="*.antt" .; then
+            echo "Found AnTT proof hole"
+            exit 1
+          fi
+          if grep -rn "unsafe\s*{" --include="*.rt" .; then
+            echo "Found unsafe block"
+            exit 1
+          fi
+
+      - name: Install prebuilt Rattle toolchain and Bazel
+        uses: rattle-tools/setup-rattle@v1
+        with:
+          version: "0.1.0"
+
+      - name: Build, prove, and test all crates
+        run: bazel test //...
+
+      - name: Build O3 oracle and benchmark
+        run: |
+          bazel build //tools/diff_oracle:tls_oracle //benches:tls_bench
+          cp -L "$(bazel info bazel-bin)/tools/diff_oracle/tls_oracle" "$RUNNER_TEMP/tls_oracle"
+
+      - name: Run OpenSSL 3 interop, RFC 8448, adversarial, and fuzz tests
+        run: python3 tools/diff_test.py --binary "$RUNNER_TEMP/tls_oracle" --cases 500
+
+      # The runner's OpenSSL is too old for X25519MLKEM768, which came with OpenSSL 3.5.
+      - name: Run live X25519MLKEM768 interop with OpenSSL 3.5
+        run: |
+          docker run --rm -v "$PWD:/workspace:ro" -v "$RUNNER_TEMP/tls_oracle:/tls_oracle:ro" -w /workspace debian:trixie sh -c '
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends openssl python3 > /dev/null &&
+            PYTHONDONTWRITEBYTECODE=1 python3 tools/diff_test.py --binary /tls_oracle --require-hybrid --only-interop'
