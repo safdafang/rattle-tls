@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "rattle_tls",
+    test_deps = ["//testdata:tls_testdata"],
+    deps = [
+        "@rattle//library/std",
+        "//handshake:tls_handshake",
+        "//keyschedule:tls_keyschedule",
+        "//record:tls_record",
+        "//session:tls_session",
+    ],
+)
+
+rattle_test(
+    name = "rattle_tls_test",
+    size = "small",
+    crate = ":rattle_tls",
+)
