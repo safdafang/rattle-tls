@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "tls_handshake",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//ct:crypto_ct",
+        "@rattle_crypto//ed25519:crypto_ed25519",
+        "@rattle_crypto//mlkem:crypto_mlkem",
+        "@rattle_crypto//x25519:crypto_x25519",
+        "@rattle_x509//der:x509_der",
+        "@rattle_x509//verify:x509_verify",
+        "@rattle_x509//x509:x509_cert",
+        "//record:tls_record",
+    ],
+)
+
+rattle_test(
+    name = "tls_handshake_test",
+    size = "small",
+    crate = ":tls_handshake",
+)

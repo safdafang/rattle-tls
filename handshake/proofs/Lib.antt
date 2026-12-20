@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.tls_handshake.crate.needs use combine_hybrid-returns-goal, signed_content-returns-goal
+from Rattle.tls_handshake.specs use client_context, server_context
+from Rattle.tls_record.specs use four_parts, spliced, two_parts
+from native.List use elements, length, lengths, replicate, take, take_of_length-le
+from std.Bool use cond
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+pub combine_hybrid-returns {𝓁} : combine_hybrid-returns-goal {𝓁}
+unfolding replicate
+combine_hybrid-returns known =
+    let one = known.args.mlkem_secret.now in
+    let two = known.args.x25519_secret.now in
+    known.put-2.ensures.value
+    ∙ ap (λ x. spliced x 32 two) known.put.ensures.value
+    ∙ two_parts (replicate 64 0) one two 32 omega omega
+
+pub signed_content-returns {𝓁} : signed_content-returns-goal {𝓁}
+unfolding replicate
+signed_content-returns known =
+    let hash = known.args.transcript_hash.now in
+    let context = known.if-by_server.context in
+    let spaces = replicate 64 32 in
+    let written : known.borrow-put-4.new
+        ≡ spliced (spliced (spliced (spliced (replicate 130 0) 0 spaces) 64 context) 97 [ 0 ]) 98 hash =
+        known.put-4.ensures.value
+        ∙ ap (λ x. spliced x 98 hash)
+            (known.put-3.ensures.value
+            ∙ ap (λ x. spliced x 97 [ 0 ])
+                (known.put-2.ensures.value ∙ ap (λ x. spliced x 64 context) known.put.ensures.value)) in
+    let chosen : context ≡ cond known.args.by_server server_context client_context =
+        elim known.if-by_server.branch [
+            inl way ↦ way.context-is ∙ ap (λ b. cond b server_context client_context) (sym way.if-by_server.is)
+          | inr way ↦ way.context-is ∙ ap (λ b. cond b server_context client_context) (sym way.if-by_server.is)
+        ] in
+    sym (take_of_length-le known.borrow-put-4.new {i = 130} omega)
+    ∙ ap (take 130) written
+    ∙ four_parts (replicate 130 0) spaces context [ 0 ] hash 64 97 98 130 refl omega refl omega
+    ∙ ap (λ c. spaces ++ (c ++ ([ 0 ] ++ hash))) chosen

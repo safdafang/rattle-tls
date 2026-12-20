@@ -1,0 +1,143 @@
+-- Formal specifications and theorems for RFC 8446 Section 4 handshake messages.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+pub from Rattle.crypto_ct.specs use AllZero, BytesEq
+pub from Rattle.x509_verify.specs use ValidAtTime
+from native.Decide use dec_lt
+from native.List use drop, get_or, get_or-drop, length, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub GROUP_X25519 : ℕ
+GROUP_X25519 = 29
+
+abbrev pub GROUP_X25519MLKEM768 : ℕ
+GROUP_X25519MLKEM768 = 4588
+
+abbrev pub MAX_EXTENSIONS : ℕ
+MAX_EXTENSIONS = 32
+
+-- Half-open span `[start, end)` inside a buffer of `len` bytes.
+abbrev pub ValidSpan : ℕ → ℕ → ℕ → Type 0
+ValidSpan start end_pos len = (start ≤ end_pos) × (end_pos ≤ len)
+
+-- The four bytes before each handshake message: its type and 24-bit length.
+abbrev pub message_header : ℕ → ℕ → List ℕ
+message_header kind len = [ kind, len / 65536, len / 256 % 256, len % 256 ]
+
+abbrev pub message_kind : List ℕ → ℕ
+message_kind b = get_or b 0 0
+
+abbrev pub message_length : List ℕ → ℕ
+message_length b = get_or b 1 0 * 65536 + get_or b 2 0 * 256 + get_or b 3 0
+
+pub message_header_round_trip : (kind len : ℕ)
+    → (message_kind (message_header kind len) ≡ kind) × (message_length (message_header kind len) ≡ len)
+message_header_round_trip kind len = (refl, omega)
+
+abbrev pub alert_bytes : ℕ → ℕ → List ℕ
+alert_bytes level description = [ level, description ]
+
+pub alert_round_trip : (level description : ℕ)
+    → (get_or (alert_bytes level description) 0 0 ≡ level)
+        × (get_or (alert_bytes level description) 1 0 ≡ description)
+alert_round_trip level description = (refl, refl)
+
+abbrev pub key_update_bytes : Bool → List ℕ
+key_update_bytes requested = [ 24, 0, 0, 1, cond requested 1 0 ]
+
+-- A KeyUpdate body is one byte, and only 0 and 1 are defined.
+abbrev pub KeyUpdateBody : List ℕ → Bool → Type 0
+KeyUpdateBody body requested = (length body ≡ 1) × (get_or body 0 0 ≡ cond requested 1 0)
+
+pub key_update_round_trip : (requested : Bool) → KeyUpdateBody (drop 4 (key_update_bytes requested)) requested
+key_update_round_trip false = (refl, refl)
+key_update_round_trip true = (refl, refl)
+
+-- The byte that asks for an update decodes in one way only.
+pub key_update_unique : (body : List ℕ) (a b : Bool) → KeyUpdateBody body a → KeyUpdateBody body b → a ≡ b
+key_update_unique body false false ha hb = refl
+key_update_unique body true true ha hb = refl
+key_update_unique body false true ha hb = absurd (omega only (ha.1, hb.1))
+key_update_unique body true false ha hb = absurd (omega only (ha.1, hb.1))
+
+-- RFC 8446 Section 4.1.3: the last eight random bytes of a server that negotiated an older version.
+abbrev pub tls12_sentinel : List ℕ
+tls12_sentinel = [ 68, 79, 87, 78, 71, 82, 68, 1 ]
+
+abbrev pub tls11_sentinel : List ℕ
+tls11_sentinel = [ 68, 79, 87, 78, 71, 82, 68, 0 ]
+
+abbrev pub DowngradeMarked : List ℕ → Type 0
+DowngradeMarked random =
+    (get_or random 24 0 ≡ 68) × (get_or random 25 0 ≡ 79) × (get_or random 26 0 ≡ 87)
+    × (get_or random 27 0 ≡ 78) × (get_or random 28 0 ≡ 71) × (get_or random 29 0 ≡ 82)
+    × (get_or random 30 0 ≡ 68) × (get_or random 31 0 ≤ 1)
+
+-- Both sentinels are caught: a random that ends in either one is marked.
+pub sentinels_marked : (random : List ℕ)
+    → (drop 24 random ≡ tls12_sentinel) ⊎ (drop 24 random ≡ tls11_sentinel)
+    → DowngradeMarked random
+sentinels_marked random (inl h) =
+    let at : (k : ℕ) → get_or random (24 + k) 0 ≡ get_or tls12_sentinel k 0 =
+        λ k. sym (get_or-drop 24 random k 0) ∙ ap (λ xs. get_or xs k 0) h in
+    (at 0, at 1, at 2, at 3, at 4, at 5, at 6, omega only (at 7))
+sentinels_marked random (inr h) =
+    let at : (k : ℕ) → get_or random (24 + k) 0 ≡ get_or tls11_sentinel k 0 =
+        λ k. sym (get_or-drop 24 random k 0) ∙ ap (λ xs. get_or xs k 0) h in
+    (at 0, at 1, at 2, at 3, at 4, at 5, at 6, omega only (at 7))
+
+-- The first `count` extension types that a parser has recorded are pairwise different.
+abbrev pub Distinct : List ℕ → ℕ → Type 0
+Distinct ids count = (i j : ℕ) → i < j → j < count → ¬ (get_or ids i 0 ≡ get_or ids j 0)
+
+-- Each step of an extension walk consumes at least the 4-byte extension header.
+abbrev pub StrictWalk : (ℕ → ℕ) → ℕ → Type 0
+StrictWalk offset steps = (i : ℕ) → i < steps → offset i + 4 ≤ offset (suc i)
+
+pub walk_progress : (offset : ℕ → ℕ) (steps : ℕ) → StrictWalk offset steps → offset 0 + 4 * steps ≤ offset steps
+walk_progress offset zero h = omega
+walk_progress offset (suc s) h =
+    omega only (walk_progress offset s (λ k hk. h k (omega only (hk))), h s omega)
+
+-- An extension block of `size` bytes is read in at most `size / 4` steps.
+pub walk_terminates : (offset : ℕ → ℕ) (steps size : ℕ)
+    → StrictWalk offset steps → offset steps ≤ offset 0 + size → 4 * steps ≤ size
+walk_terminates offset steps size h hle = omega only (walk_progress offset steps h, hle)
+
+-- What parsing a ClientHello promises about the offsets that it returns.
+abbrev pub HelloSpans : ℕ → ℕ → ℕ → ℕ → Bool → ℕ → Bool → ℕ → Type 0
+HelloSpans len sid_len sni_start sni_end has_x x_at has_h h_at =
+    (sid_len ≤ 32)
+    × ValidSpan sni_start sni_end len
+    × (has_x ≡ true → x_at + 32 ≤ len)
+    × (has_h ≡ true → h_at + 1216 ≤ len)
+
+-- The share length that RFC 8446 and RFC 10024 fix for each group.
+abbrev pub ServerShare : ℕ → ℕ → Type 0
+ServerShare group size =
+    ((group ≡ GROUP_X25519) × (size ≡ 32)) ⊎ ((group ≡ GROUP_X25519MLKEM768) × (size ≡ 1120))
+
+-- "TLS 1.3, server CertificateVerify" and its client variant.
+abbrev pub server_context : List ℕ
+server_context = [
+  84, 76, 83, 32, 49, 46, 51, 44, 32, 115, 101, 114, 118, 101, 114, 32, 67, 101, 114, 116, 105, 102,
+  105, 99, 97, 116, 101, 86, 101, 114, 105, 102, 121
+]
+
+abbrev pub client_context : List ℕ
+client_context = [
+  84, 76, 83, 32, 49, 46, 51, 44, 32, 99, 108, 105, 101, 110, 116, 32, 67, 101, 114, 116, 105, 102,
+  105, 99, 97, 116, 101, 86, 101, 114, 105, 102, 121
+]
+
+-- RFC 8446 Section 4.4.3: 64 spaces, the context string, a zero byte, the transcript hash.
+abbrev pub signed_content : Bool → List ℕ → List ℕ
+signed_content by_server hash =
+    replicate 64 32 ++ (cond by_server server_context client_context ++ ([ 0 ] ++ hash))
+
+-- A signature for one role is never a signature over the other role's content.
+pub contexts_differ : ¬ (server_context ≡ client_context)
+contexts_differ h = absurd (omega only (ap (λ xs. get_or xs 9 0) h))

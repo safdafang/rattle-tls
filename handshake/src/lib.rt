@@ -1,0 +1,1455 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Zero-allocation RFC 8446 Section 4 handshake messages with Ed25519 authentication and
+//! X25519 or X25519MLKEM768 (RFC 10024) key shares.
+
+ghost { from Prim.Native.Nat use ◌-◌, ◌%◌, ◌/◌ };
+ghost { from native.List use drop, get_or, length, take };
+ghost { from std.Bool use cond, false, true };
+
+use crypto_ct::{ct_eq, zeroize, zeroize_32};
+use crypto_ed25519::{sign, verify_strict};
+use crypto_mlkem::{decaps_internal, encaps_internal};
+use crypto_x25519::diffie_hellman;
+use tls_record::put;
+use x509_cert::{Certificate, KU_DIGITAL_SIGNATURE, PublicKeyAlg, san_contains_dns};
+use x509_verify::{VerifyError, verify_chain_2, verify_chain_3};
+
+pub const HS_CLIENT_HELLO: u8 = 1;
+pub const HS_SERVER_HELLO: u8 = 2;
+pub const HS_NEW_SESSION_TICKET: u8 = 4;
+pub const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+pub const HS_CERTIFICATE: u8 = 11;
+pub const HS_CERTIFICATE_VERIFY: u8 = 15;
+pub const HS_FINISHED: u8 = 20;
+pub const HS_KEY_UPDATE: u8 = 24;
+
+pub const EXT_SERVER_NAME: u16 = 0;
+pub const EXT_SUPPORTED_GROUPS: u16 = 10;
+pub const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
+pub const EXT_PRE_SHARED_KEY: u16 = 41;
+pub const EXT_SUPPORTED_VERSIONS: u16 = 43;
+pub const EXT_KEY_SHARE: u16 = 51;
+
+pub const TLS13: u16 = 0x0304;
+pub const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+pub const SIG_ED25519: u16 = 0x0807;
+pub const GROUP_X25519: u16 = 0x001D;
+pub const GROUP_X25519MLKEM768: u16 = 0x11EC;
+
+pub const MLKEM_EK_LEN: usize = 1184;
+pub const MLKEM_DK_LEN: usize = 2400;
+pub const MLKEM_CT_LEN: usize = 1088;
+pub const HYBRID_CLIENT_SHARE_LEN: usize = 1216;
+pub const HYBRID_SERVER_SHARE_LEN: usize = 1120;
+
+pub const MESSAGE_HEADER_LEN: usize = 4;
+pub const MAX_EXTENSIONS: usize = 32;
+pub const MAX_SERVER_NAME_LEN: usize = 255;
+pub const MAX_CLIENT_HELLO_LEN: usize = 1630;
+pub const MAX_SERVER_HELLO_LEN: usize = 1210;
+pub const CERTIFICATE_VERIFY_LEN: usize = 72;
+pub const FINISHED_LEN: usize = 36;
+
+pub const ALERT_CLOSE_NOTIFY: u8 = 0;
+pub const ALERT_USER_CANCELED: u8 = 90;
+pub const ALERT_LEVEL_WARNING: u8 = 1;
+pub const ALERT_LEVEL_FATAL: u8 = 2;
+
+/// An EncryptedExtensions message without extensions.
+pub const EMPTY_ENCRYPTED_EXTENSIONS: [u8; 6] = [8, 0, 0, 2, 0, 0];
+
+const SERVER_CONTEXT: [u8; 33] = *b"TLS 1.3, server CertificateVerify";
+const CLIENT_CONTEXT: [u8; 33] = *b"TLS 1.3, client CertificateVerify";
+
+/// SHA-256 of "HelloRetryRequest", the random of a ServerHello that asks for a retry.
+const HELLO_RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum TlsError {
+    UnexpectedMessage,
+    BadRecordMac,
+    RecordOverflow,
+    HandshakeFailure,
+    BadCertificate,
+    UnsupportedCertificate,
+    CertificateExpired,
+    IllegalParameter,
+    UnknownCa,
+    DecodeError,
+    DecryptError,
+    ProtocolVersion,
+    InternalError,
+    MissingExtension,
+    UnsupportedExtension,
+    PeerAlert,
+    Closed,
+    WrongState,
+    OutputTooSmall,
+}
+
+/// The RFC 8446 Section 6 alert description that reports an error to the peer.
+pub fn alert_description(e: TlsError) -> u8 {
+    match e {
+        TlsError::UnexpectedMessage => 10,
+        TlsError::BadRecordMac => 20,
+        TlsError::RecordOverflow => 22,
+        TlsError::HandshakeFailure => 40,
+        TlsError::BadCertificate => 42,
+        TlsError::UnsupportedCertificate => 43,
+        TlsError::CertificateExpired => 45,
+        TlsError::IllegalParameter => 47,
+        TlsError::UnknownCa => 48,
+        TlsError::DecodeError => 50,
+        TlsError::DecryptError => 51,
+        TlsError::ProtocolVersion => 70,
+        TlsError::MissingExtension => 109,
+        TlsError::UnsupportedExtension => 110,
+        _ => 80,
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+// Readers. Each takes `pos <= end <= buf.len()` and returns offsets inside `pos..end`.
+
+fn read_u16(buf: &[u8], pos: usize) -> u16
+    requires { pos + 2 ≤ length buf.now }
+{
+    buf[pos] as u16 * 256 + buf[pos + 1] as u16
+}
+
+fn read_vec8(buf: &[u8], pos: usize, end: usize) -> Result<Span, TlsError>
+    requires { specs.ValidSpan pos end (length buf.now) }
+    ensures advance {
+        elim result [ Ok s ↦ (s.start ≡ pos + 1) × specs.ValidSpan s.start s.end end | Err _ ↦ ⊤ ]
+    }
+{
+    if end - pos < 1 {
+        return Err(TlsError::DecodeError);
+    }
+    let len = buf[pos] as usize;
+    if end - pos - 1 < len {
+        return Err(TlsError::DecodeError);
+    }
+    Ok(Span { start: pos + 1, end: pos + 1 + len })
+}
+
+fn read_vec16(buf: &[u8], pos: usize, end: usize) -> Result<Span, TlsError>
+    requires { specs.ValidSpan pos end (length buf.now) }
+    ensures advance {
+        elim result [ Ok s ↦ (s.start ≡ pos + 2) × specs.ValidSpan s.start s.end end | Err _ ↦ ⊤ ]
+    }
+{
+    if end - pos < 2 {
+        return Err(TlsError::DecodeError);
+    }
+    let len = buf[pos] as usize * 256 + buf[pos + 1] as usize;
+    if end - pos - 2 < len {
+        return Err(TlsError::DecodeError);
+    }
+    Ok(Span { start: pos + 2, end: pos + 2 + len })
+}
+
+fn read_vec24(buf: &[u8], pos: usize, end: usize) -> Result<Span, TlsError>
+    requires { specs.ValidSpan pos end (length buf.now) }
+    ensures advance {
+        elim result [ Ok s ↦ (s.start ≡ pos + 3) × specs.ValidSpan s.start s.end end | Err _ ↦ ⊤ ]
+    }
+{
+    if end - pos < 3 {
+        return Err(TlsError::DecodeError);
+    }
+    let len = buf[pos] as usize * 65536 + buf[pos + 1] as usize * 256 + buf[pos + 2] as usize;
+    if end - pos - 3 < len {
+        return Err(TlsError::DecodeError);
+    }
+    Ok(Span { start: pos + 3, end: pos + 3 + len })
+}
+
+/// Copies 32 bytes out of a message.
+pub fn read_32(buf: &[u8], pos: usize) -> [u8; 32]
+    requires { pos + 32 ≤ length buf.now }
+{
+    let mut out = [0u8; 32];
+    put(&mut out, 0, &buf[pos..pos + 32]);
+    out
+}
+
+/// One extension: its type and the span of its data.
+#[derive(Clone, Copy, Drop)]
+pub struct Extension {
+    pub id: u16,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Reads the next extension. The cursor always moves by at least 4 bytes.
+pub fn read_extension(buf: &[u8], pos: usize, end: usize) -> Result<Extension, TlsError>
+    requires { specs.ValidSpan pos end (length buf.now) }
+    ensures strict_progress {
+        elim result [
+            Ok e ↦ (e.start ≡ pos + 4) × (pos + 4 ≤ e.end) × (e.end ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if end - pos < 4 {
+        return Err(TlsError::DecodeError);
+    }
+    let id = read_u16(buf, pos);
+    match read_vec16(buf, pos + 2, end) {
+        Ok(data) => Ok(Extension { id, start: data.start, end: data.end }),
+        Err(e) => Err(e),
+    }
+}
+
+/// The extension types seen so far in one message, which are never equal to each other.
+#[derive(Drop)]
+pub struct SeenExtensions {
+    ids: [u16; 32],
+    count: usize,
+    ghost bounded: { count ≤ specs.MAX_EXTENSIONS },
+    ghost distinct: { specs.Distinct ids count },
+}
+
+impl SeenExtensions {
+    pub fn new() -> SeenExtensions {
+        SeenExtensions { ids: [0u16; 32], count: 0 }
+    }
+
+    /// Records a type, or refuses it because it was there already.
+    pub fn insert(&mut self, id: u16) -> Result<(), TlsError> {
+        let mut i: usize = 0;
+        'scan: while i < self.count {
+            if self.ids[i] == id {
+                return Err(TlsError::IllegalParameter);
+            }
+            i += 1;
+        }
+        if self.count >= MAX_EXTENSIONS {
+            return Err(TlsError::DecodeError);
+        }
+        let at = self.count;
+        self.ids[at] = id;
+        self.count = at + 1;
+        Ok(())
+    }
+}
+
+/// Whether a list of 2-byte codes contains `code`.
+fn contains_code(buf: &[u8], start: usize, end: usize, code: u16) -> bool
+    requires { specs.ValidSpan start end (length buf.now) }
+{
+    let mut pos = start;
+    'codes: while end - pos >= 2 {
+        if read_u16(buf, pos) == code {
+            return true;
+        }
+        pos += 2;
+    }
+    false
+}
+
+/// Reads a 16-bit-length list of 2-byte codes that fills an extension, and looks for two of them.
+fn read_code_list(buf: &[u8], ext: Extension, a: u16, b: u16) -> Result<(bool, bool), TlsError>
+    requires { specs.ValidSpan ext.start ext.end (length buf.now) }
+{
+    let list = match read_vec16(buf, ext.start, ext.end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    let size = list.end - list.start;
+    if list.end != ext.end || size == 0 || size % 2 != 0 {
+        return Err(TlsError::DecodeError);
+    }
+    Ok((contains_code(buf, list.start, list.end, a), contains_code(buf, list.start, list.end, b)))
+}
+
+/// A parsed ClientHello. Offsets index the message body.
+#[derive(Clone, Copy, Drop)]
+pub struct ClientHello {
+    pub random: [u8; 32],
+    pub session_id: [u8; 32],
+    pub session_id_len: usize,
+    pub has_server_name: bool,
+    pub server_name: Span,
+    pub offers_tls13: bool,
+    pub has_groups: bool,
+    pub lists_x25519: bool,
+    pub lists_hybrid: bool,
+    pub has_signature_algorithms: bool,
+    pub accepts_ed25519: bool,
+    pub has_key_share: bool,
+    pub has_x25519_share: bool,
+    pub x25519_at: usize,
+    pub has_hybrid_share: bool,
+    pub hybrid_at: usize,
+}
+
+/// `server_name` holds one non-empty `host_name` entry (RFC 6066 Section 3).
+fn read_server_name(buf: &[u8], ext: Extension) -> Result<Span, TlsError>
+    requires { specs.ValidSpan ext.start ext.end (length buf.now) }
+    ensures inside { elim result [ Ok s ↦ specs.ValidSpan s.start s.end ext.end | Err _ ↦ ⊤ ] }
+{
+    let list = match read_vec16(buf, ext.start, ext.end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if list.end != ext.end || list.end - list.start < 3 || buf[list.start] != 0 {
+        return Err(TlsError::DecodeError);
+    }
+    let name = match read_vec16(buf, list.start + 1, list.end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if name.end != list.end || name.start == name.end {
+        return Err(TlsError::DecodeError);
+    }
+    Ok(name)
+}
+
+/// Offsets of the key shares that this library can use.
+#[derive(Clone, Copy, Drop)]
+struct Shares {
+    has_x25519: bool,
+    x25519_at: usize,
+    has_hybrid: bool,
+    hybrid_at: usize,
+}
+
+fn read_client_shares(buf: &[u8], ext: Extension) -> Result<Shares, TlsError>
+    requires { specs.ValidSpan ext.start ext.end (length buf.now) }
+    ensures inside {
+        elim result [
+            Ok s ↦
+                (s.has_x25519 ≡ true → s.x25519_at + 32 ≤ length buf.now)
+                × (s.has_hybrid ≡ true → s.hybrid_at + 1216 ≤ length buf.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let list = match read_vec16(buf, ext.start, ext.end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if list.end != ext.end {
+        return Err(TlsError::DecodeError);
+    }
+    let mut shares = Shares { has_x25519: false, x25519_at: 0, has_hybrid: false, hybrid_at: 0 };
+    let mut pos = list.start;
+    'shares: while pos < list.end {
+        // A KeyShareEntry has the layout of an extension: a code and a 16-bit-length value.
+        let entry = match read_extension(buf, pos, list.end) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        let size = entry.end - entry.start;
+        if size == 0 {
+            return Err(TlsError::DecodeError);
+        }
+        if entry.id == GROUP_X25519 {
+            if shares.has_x25519 || size != 32 {
+                return Err(TlsError::IllegalParameter);
+            }
+            shares.has_x25519 = true;
+            shares.x25519_at = entry.start;
+        } else if entry.id == GROUP_X25519MLKEM768 {
+            if shares.has_hybrid || size != HYBRID_CLIENT_SHARE_LEN {
+                return Err(TlsError::IllegalParameter);
+            }
+            shares.has_hybrid = true;
+            shares.hybrid_at = entry.start;
+        }
+        pos = entry.end;
+    }
+    Ok(shares)
+}
+
+/// Applies one ClientHello extension. Unknown ones are ignored, as RFC 8446 Section 4.2 asks.
+fn apply_client_extension(buf: &[u8], ext: Extension, hello: ClientHello) -> Result<ClientHello, TlsError>
+    requires {
+        specs.ValidSpan ext.start ext.end (length buf.now)
+        × specs.HelloSpans (length buf.now) hello.session_id_len hello.server_name.start hello.server_name.end
+            hello.has_x25519_share hello.x25519_at hello.has_hybrid_share hello.hybrid_at
+    }
+    ensures spans {
+        elim result [
+            Ok h ↦ specs.HelloSpans (length buf.now) h.session_id_len h.server_name.start h.server_name.end
+                h.has_x25519_share h.x25519_at h.has_hybrid_share h.hybrid_at
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut h = hello;
+    if ext.id == EXT_SUPPORTED_VERSIONS {
+        let list = match read_vec8(buf, ext.start, ext.end) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        let size = list.end - list.start;
+        if list.end != ext.end || size == 0 || size % 2 != 0 {
+            return Err(TlsError::DecodeError);
+        }
+        h.offers_tls13 = contains_code(buf, list.start, list.end, TLS13);
+    } else if ext.id == EXT_SUPPORTED_GROUPS {
+        let (x, hybrid) = match read_code_list(buf, ext, GROUP_X25519, GROUP_X25519MLKEM768) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        h.has_groups = true;
+        h.lists_x25519 = x;
+        h.lists_hybrid = hybrid;
+    } else if ext.id == EXT_SIGNATURE_ALGORITHMS {
+        let (ed, _) = match read_code_list(buf, ext, SIG_ED25519, SIG_ED25519) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        h.has_signature_algorithms = true;
+        h.accepts_ed25519 = ed;
+    } else if ext.id == EXT_SERVER_NAME {
+        h.server_name = match read_server_name(buf, ext) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        h.has_server_name = true;
+    } else if ext.id == EXT_KEY_SHARE {
+        let shares = match read_client_shares(buf, ext) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        h.has_key_share = true;
+        h.has_x25519_share = shares.has_x25519;
+        h.x25519_at = shares.x25519_at;
+        h.has_hybrid_share = shares.has_hybrid;
+        h.hybrid_at = shares.hybrid_at;
+    }
+    Ok(h)
+}
+
+/// Parses and checks a ClientHello body.
+pub fn parse_client_hello(body: &[u8]) -> Result<ClientHello, TlsError>
+    ensures spans {
+        elim result [
+            Ok h ↦ specs.HelloSpans (length body.now) h.session_id_len h.server_name.start h.server_name.end
+                h.has_x25519_share h.x25519_at h.has_hybrid_share h.hybrid_at
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures only_tls13 { elim result [ Ok h ↦ h.offers_tls13 ≡ true | Err _ ↦ ⊤ ] }
+{
+    let end = body.len();
+    if end < 35 {
+        return Err(TlsError::DecodeError);
+    }
+    if read_u16(body, 0) != 0x0303 {
+        return Err(TlsError::ProtocolVersion);
+    }
+    let session = match read_vec8(body, 34, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    let session_len = session.end - session.start;
+    if session_len > 32 {
+        return Err(TlsError::DecodeError);
+    }
+    let mut session_id = [0u8; 32];
+    put(&mut session_id, 0, &body[session.start..session.end]);
+    let suites = match read_vec16(body, session.end, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    let suites_len = suites.end - suites.start;
+    if suites_len == 0 || suites_len % 2 != 0 {
+        return Err(TlsError::DecodeError);
+    }
+    let compression = match read_vec8(body, suites.end, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if compression.end == end {
+        // No extensions at all, so the client is older than TLS 1.3.
+        return Err(TlsError::ProtocolVersion);
+    }
+    let exts = match read_vec16(body, compression.end, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if exts.end != end {
+        return Err(TlsError::DecodeError);
+    }
+    let mut hello = ClientHello {
+        random: read_32(body, 2),
+        session_id,
+        session_id_len: session_len,
+        has_server_name: false,
+        server_name: Span { start: 0, end: 0 },
+        offers_tls13: false,
+        has_groups: false,
+        lists_x25519: false,
+        lists_hybrid: false,
+        has_signature_algorithms: false,
+        accepts_ed25519: false,
+        has_key_share: false,
+        has_x25519_share: false,
+        x25519_at: 0,
+        has_hybrid_share: false,
+        hybrid_at: 0,
+    };
+    let mut seen = SeenExtensions::new();
+    let mut pos = exts.start;
+    'walk: while pos < end {
+        let ext = match read_extension(body, pos, end) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match seen.insert(ext.id) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        // RFC 8446 Section 4.2.11: pre_shared_key has to come last.
+        if ext.id == EXT_PRE_SHARED_KEY && ext.end != end {
+            return Err(TlsError::IllegalParameter);
+        }
+        hello = match apply_client_extension(body, ext, hello) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        pos = ext.end;
+    }
+    if !hello.offers_tls13 {
+        return Err(TlsError::ProtocolVersion);
+    }
+    if compression.end - compression.start != 1 || body[compression.start] != 0 {
+        return Err(TlsError::IllegalParameter);
+    }
+    if !contains_code(body, suites.start, suites.end, TLS_CHACHA20_POLY1305_SHA256) {
+        return Err(TlsError::HandshakeFailure);
+    }
+    if !hello.has_groups || !hello.has_key_share || !hello.has_signature_algorithms {
+        return Err(TlsError::MissingExtension);
+    }
+    if (hello.has_x25519_share && !hello.lists_x25519) || (hello.has_hybrid_share && !hello.lists_hybrid) {
+        return Err(TlsError::IllegalParameter);
+    }
+    if !hello.accepts_ed25519 {
+        return Err(TlsError::HandshakeFailure);
+    }
+    Ok(hello)
+}
+
+/// Picks the key exchange group, with the hybrid one first.
+pub fn select_group(hello: &ClientHello, allow_hybrid: bool, allow_x25519: bool) -> Result<u16, TlsError>
+    ensures has_share {
+        elim result [
+            Ok g ↦
+                ((g ≡ specs.GROUP_X25519MLKEM768) × (hello.now.has_hybrid_share ≡ true) × (allow_hybrid ≡ true))
+                ⊎ ((g ≡ specs.GROUP_X25519) × (hello.now.has_x25519_share ≡ true) × (allow_x25519 ≡ true))
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if allow_hybrid && hello.has_hybrid_share {
+        return Ok(GROUP_X25519MLKEM768);
+    }
+    if allow_x25519 && hello.has_x25519_share {
+        return Ok(GROUP_X25519);
+    }
+    Err(TlsError::HandshakeFailure)
+}
+
+/// Whether a server's random carries an RFC 8446 Section 4.1.3 downgrade sentinel.
+pub fn is_downgrade(random: &[u8; 32]) -> bool
+    ensures caught { specs.DowngradeMarked random.now → result ≡ true }
+    ensures exact { result ≡ true → specs.DowngradeMarked random.now }
+{
+    random[24] == 0x44
+        && random[25] == 0x4f
+        && random[26] == 0x57
+        && random[27] == 0x4e
+        && random[28] == 0x47
+        && random[29] == 0x52
+        && random[30] == 0x44
+        && random[31] <= 1
+}
+
+/// A parsed ServerHello. `share` indexes the message body.
+#[derive(Clone, Copy, Drop)]
+pub struct ServerHello {
+    pub random: [u8; 32],
+    pub group: u16,
+    pub share: Span,
+}
+
+/// Parses a ServerHello body and checks it against what the client offered.
+pub fn parse_server_hello(
+    body: &[u8],
+    session_id: &[u8; 32],
+    offered_hybrid: bool,
+    offered_x25519: bool,
+) -> Result<ServerHello, TlsError>
+    ensures no_downgrade { elim result [ Ok h ↦ ¬ (specs.DowngradeMarked h.random) | Err _ ↦ ⊤ ] }
+    ensures share {
+        elim result [
+            Ok h ↦
+                specs.ValidSpan h.share.start h.share.end (length body.now)
+                × specs.ServerShare h.group (h.share.end - h.share.start)
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures offered {
+        elim result [
+            Ok h ↦
+                (h.group ≡ specs.GROUP_X25519MLKEM768 → offered_hybrid ≡ true)
+                × (h.group ≡ specs.GROUP_X25519 → offered_x25519 ≡ true)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let end = body.len();
+    if end < 35 {
+        return Err(TlsError::DecodeError);
+    }
+    if read_u16(body, 0) != 0x0303 {
+        return Err(TlsError::ProtocolVersion);
+    }
+    let random = read_32(body, 2);
+    if is_downgrade(&random) {
+        return Err(TlsError::IllegalParameter);
+    }
+    if ct_eq(&random, &HELLO_RETRY_RANDOM) {
+        // Every offered group comes with a share, so a retry has nothing left to ask for.
+        return Err(TlsError::HandshakeFailure);
+    }
+    let session = match read_vec8(body, 34, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if end - session.end < 3 {
+        return Err(TlsError::DecodeError);
+    }
+    if end - session.end == 3 {
+        return Err(TlsError::ProtocolVersion);
+    }
+    let exts = match read_vec16(body, session.end + 3, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if exts.end != end {
+        return Err(TlsError::DecodeError);
+    }
+    let mut version_ok = false;
+    let mut has_share = false;
+    let mut group: u16 = 0;
+    let mut share = Span { start: 0, end: 0 };
+    let mut seen = SeenExtensions::new();
+    let mut pos = exts.start;
+    'walk: while pos < end {
+        let ext = match read_extension(body, pos, end) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match seen.insert(ext.id) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        if ext.id == EXT_SUPPORTED_VERSIONS {
+            if ext.end - ext.start != 2 {
+                return Err(TlsError::DecodeError);
+            }
+            if read_u16(body, ext.start) != TLS13 {
+                return Err(TlsError::IllegalParameter);
+            }
+            version_ok = true;
+        } else if ext.id == EXT_KEY_SHARE {
+            let entry = match read_extension(body, ext.start, ext.end) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            };
+            if entry.end != ext.end {
+                return Err(TlsError::DecodeError);
+            }
+            group = entry.id;
+            share = Span { start: entry.start, end: entry.end };
+            has_share = true;
+        } else {
+            return Err(TlsError::UnsupportedExtension);
+        }
+        pos = ext.end;
+    }
+    if !version_ok {
+        return Err(TlsError::ProtocolVersion);
+    }
+    if !ct_eq(&body[session.start..session.end], session_id) {
+        return Err(TlsError::IllegalParameter);
+    }
+    if read_u16(body, session.end) != TLS_CHACHA20_POLY1305_SHA256 || body[session.end + 2] != 0 {
+        return Err(TlsError::IllegalParameter);
+    }
+    if !has_share {
+        return Err(TlsError::MissingExtension);
+    }
+    let size = share.end - share.start;
+    if group == GROUP_X25519MLKEM768 {
+        if !offered_hybrid || size != HYBRID_SERVER_SHARE_LEN {
+            return Err(TlsError::IllegalParameter);
+        }
+    } else if group == GROUP_X25519 {
+        if !offered_x25519 || size != 32 {
+            return Err(TlsError::IllegalParameter);
+        }
+    } else {
+        return Err(TlsError::IllegalParameter);
+    }
+    Ok(ServerHello { random, group, share })
+}
+
+/// Checks an EncryptedExtensions body. Only answers to what this client offers are allowed.
+pub fn parse_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
+    let end = body.len();
+    let exts = match read_vec16(body, 0, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if exts.end != end {
+        return Err(TlsError::DecodeError);
+    }
+    let mut seen = SeenExtensions::new();
+    let mut pos = exts.start;
+    'walk: while pos < end {
+        let ext = match read_extension(body, pos, end) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match seen.insert(ext.id) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        if ext.id == EXT_SERVER_NAME {
+            if ext.start != ext.end {
+                return Err(TlsError::DecodeError);
+            }
+        } else if ext.id == EXT_SUPPORTED_GROUPS {
+            match read_code_list(body, ext, 0, 0) {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        } else if ext.id == EXT_SUPPORTED_VERSIONS
+            || ext.id == EXT_KEY_SHARE
+            || ext.id == EXT_SIGNATURE_ALGORITHMS
+            || ext.id == EXT_PRE_SHARED_KEY
+        {
+            return Err(TlsError::IllegalParameter);
+        } else {
+            return Err(TlsError::UnsupportedExtension);
+        }
+        pos = ext.end;
+    }
+    Ok(())
+}
+
+/// The certificates of a Certificate message, leaf first. `count` is 1, 2 or 3.
+#[derive(Clone, Copy, Drop)]
+pub struct CertificateChain {
+    pub count: usize,
+    pub leaf: Span,
+    pub second: Span,
+    pub third: Span,
+}
+
+/// Parses a server's Certificate body.
+pub fn parse_certificate_message(body: &[u8]) -> Result<CertificateChain, TlsError>
+    ensures spans {
+        elim result [
+            Ok c ↦
+                (1 ≤ c.count) × (c.count ≤ 3)
+                × specs.ValidSpan c.leaf.start c.leaf.end (length body.now)
+                × specs.ValidSpan c.second.start c.second.end (length body.now)
+                × specs.ValidSpan c.third.start c.third.end (length body.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let end = body.len();
+    if end < 4 {
+        return Err(TlsError::DecodeError);
+    }
+    // Without client authentication the request context is empty.
+    if body[0] != 0 {
+        return Err(TlsError::IllegalParameter);
+    }
+    let list = match read_vec24(body, 1, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if list.end != end {
+        return Err(TlsError::DecodeError);
+    }
+    let none = Span { start: 0, end: 0 };
+    let mut chain = CertificateChain { count: 0, leaf: none, second: none, third: none };
+    let mut pos = list.start;
+    'certs: while pos < end {
+        let cert = match read_vec24(body, pos, end) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        if cert.start == cert.end {
+            return Err(TlsError::DecodeError);
+        }
+        let exts = match read_vec16(body, cert.end, end) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        // This client offers neither status_request nor signed_certificate_timestamp.
+        if exts.start != exts.end {
+            return Err(TlsError::UnsupportedExtension);
+        }
+        if chain.count == 0 {
+            chain.leaf = cert;
+        } else if chain.count == 1 {
+            chain.second = cert;
+        } else if chain.count == 2 {
+            chain.third = cert;
+        } else {
+            return Err(TlsError::UnsupportedCertificate);
+        }
+        chain.count += 1;
+        pos = exts.end;
+    }
+    if chain.count == 0 {
+        return Err(TlsError::DecodeError);
+    }
+    Ok(chain)
+}
+
+fn certificate_error(e: VerifyError) -> TlsError {
+    match e {
+        VerifyError::CertExpired => TlsError::CertificateExpired,
+        VerifyError::CertNotYetValid => TlsError::CertificateExpired,
+        VerifyError::IssuerMismatch => TlsError::UnknownCa,
+        VerifyError::IssuerNotCa => TlsError::UnknownCa,
+        VerifyError::IssuerKeyNotEd25519 => TlsError::UnsupportedCertificate,
+        VerifyError::InvalidTimestamp => TlsError::InternalError,
+        _ => TlsError::BadCertificate,
+    }
+}
+
+/// Verifies a server's chain up to `root_der` at `now_unix`, and its name against `host`.
+/// A server may also send the root itself, which then has to be the trusted one.
+pub fn verify_server_chain(
+    body: &[u8],
+    chain: &CertificateChain,
+    root_der: &[u8],
+    now_unix: u64,
+    host: &[u8],
+) -> Result<Certificate, TlsError>
+    requires {
+        (1 ≤ chain.now.count) × (chain.now.count ≤ 3)
+        × specs.ValidSpan chain.now.leaf.start chain.now.leaf.end (length body.now)
+        × specs.ValidSpan chain.now.second.start chain.now.second.end (length body.now)
+        × specs.ValidSpan chain.now.third.start chain.now.third.end (length body.now)
+    }
+    ensures fail_closed {
+        elim result [
+            Ok leaf ↦
+                (leaf.has_unknown_critical_ext ≡ false)
+                × specs.ValidAtTime leaf.not_before_abs leaf.not_after_abs now_unix
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let leaf_der = &body[chain.leaf.start..chain.leaf.end];
+    let second_der = &body[chain.second.start..chain.second.end];
+    let third_der = &body[chain.third.start..chain.third.end];
+    if chain.count == 3 && !ct_eq(third_der, root_der) {
+        return Err(TlsError::UnknownCa);
+    }
+    let verified = if chain.count == 1 || (chain.count == 2 && ct_eq(second_der, root_der)) {
+        verify_chain_2(leaf_der, root_der, now_unix)
+    } else {
+        verify_chain_3(leaf_der, second_der, root_der, now_unix)
+    };
+    let leaf = match verified {
+        Ok(c) => c,
+        Err(e) => return Err(certificate_error(e)),
+    };
+    match leaf.spki_alg {
+        PublicKeyAlg::Ed25519 => {}
+        PublicKeyAlg::X25519 => return Err(TlsError::UnsupportedCertificate),
+    }
+    if leaf.key_usage.present && leaf.key_usage.bits & KU_DIGITAL_SIGNATURE == 0 {
+        return Err(TlsError::BadCertificate);
+    }
+    if !san_contains_dns(leaf_der, &leaf, host) {
+        return Err(TlsError::BadCertificate);
+    }
+    Ok(leaf)
+}
+
+/// The bytes that a CertificateVerify signs.
+pub fn signed_content(by_server: bool, transcript_hash: &[u8; 32]) -> [u8; 130]
+    ensures { result ≡ specs.signed_content by_server transcript_hash.now }
+{
+    let mut out = [0u8; 130];
+    put(&mut out, 0, &[0x20u8; 64]);
+    let context = if by_server { SERVER_CONTEXT } else { CLIENT_CONTEXT };
+    put(&mut out, 64, &context);
+    put(&mut out, 97, &[0u8]);
+    put(&mut out, 98, transcript_hash);
+    out
+}
+
+pub fn sign_transcript(seed: &[u8; 32], by_server: bool, transcript_hash: &[u8; 32]) -> [u8; 64] {
+    sign(seed, &signed_content(by_server, transcript_hash))
+}
+
+pub fn verify_transcript(
+    public_key: &[u8; 32],
+    by_server: bool,
+    transcript_hash: &[u8; 32],
+    signature: &[u8; 64],
+) -> bool {
+    verify_strict(public_key, &signed_content(by_server, transcript_hash), signature)
+}
+
+/// Parses a CertificateVerify body, which has to hold an Ed25519 signature.
+pub fn parse_certificate_verify(body: &[u8]) -> Result<[u8; 64], TlsError> {
+    if body.len() < 4 {
+        return Err(TlsError::DecodeError);
+    }
+    if read_u16(body, 0) != SIG_ED25519 {
+        return Err(TlsError::IllegalParameter);
+    }
+    if read_u16(body, 2) != 64 || body.len() != 68 {
+        return Err(TlsError::DecodeError);
+    }
+    let mut out = [0u8; 64];
+    put(&mut out, 0, &body[4..68]);
+    Ok(out)
+}
+
+pub fn parse_finished(body: &[u8]) -> Result<[u8; 32], TlsError> {
+    if body.len() != 32 {
+        return Err(TlsError::DecodeError);
+    }
+    Ok(read_32(body, 0))
+}
+
+/// Parses a KeyUpdate body and returns whether the peer asks for one back.
+pub fn parse_key_update(body: &[u8]) -> Result<bool, TlsError>
+    ensures exact { elim result [ Ok requested ↦ specs.KeyUpdateBody body.now requested | Err _ ↦ ⊤ ] }
+{
+    if body.len() != 1 {
+        return Err(TlsError::DecodeError);
+    }
+    let request = body[0];
+    if request == 0 {
+        return Ok(false);
+    }
+    if request == 1 {
+        return Ok(true);
+    }
+    Err(TlsError::IllegalParameter)
+}
+
+/// Checks the structure of a NewSessionTicket. Its content is not used.
+pub fn check_new_session_ticket(body: &[u8]) -> Result<(), TlsError> {
+    let end = body.len();
+    if end < 8 {
+        return Err(TlsError::DecodeError);
+    }
+    let nonce = match read_vec8(body, 8, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    let ticket = match read_vec16(body, nonce.end, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    let exts = match read_vec16(body, ticket.end, end) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if ticket.start == ticket.end || exts.end != end {
+        return Err(TlsError::DecodeError);
+    }
+    Ok(())
+}
+
+/// Encodes a handshake message header.
+pub fn encode_message_header(kind: u8, len: usize) -> [u8; 4]
+    requires { len < 16777216 }
+    ensures { result ≡ specs.message_header kind len }
+{
+    [kind, (len / 65536) as u8, (len / 256 % 256) as u8, (len % 256) as u8]
+}
+
+/// Decodes a handshake message header into its type and body length.
+pub fn decode_message_header(bytes: &[u8; 4]) -> (u8, usize)
+    ensures {
+        (result.0 ≡ specs.message_kind bytes.now) × (result.1 ≡ specs.message_length bytes.now)
+        × (result.1 < 16777216)
+    }
+{
+    (bytes[0], bytes[1] as usize * 65536 + bytes[2] as usize * 256 + bytes[3] as usize)
+}
+
+pub fn encode_alert(level: u8, description: u8) -> [u8; 2]
+    ensures { result ≡ specs.alert_bytes level description }
+{
+    [level, description]
+}
+
+/// Parses an alert, which has to be exactly two bytes.
+pub fn parse_alert(body: &[u8]) -> Result<(u8, u8), TlsError>
+    ensures exact {
+        elim result [
+            Ok a ↦ (length body.now ≡ 2) × (a.0 ≡ get_or body.now 0 0) × (a.1 ≡ get_or body.now 1 0)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if body.len() != 2 {
+        return Err(TlsError::DecodeError);
+    }
+    Ok((body[0], body[1]))
+}
+
+pub fn encode_key_update(request: bool) -> [u8; 5]
+    ensures { result ≡ specs.key_update_bytes request }
+{
+    [HS_KEY_UPDATE, 0, 0, 1, if request { 1 } else { 0 }]
+}
+
+pub fn encode_finished(verify_data: &[u8; 32]) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    put(&mut out, 0, &encode_message_header(HS_FINISHED, 32));
+    put(&mut out, 4, verify_data);
+    out
+}
+
+pub fn encode_certificate_verify(signature: &[u8; 64]) -> [u8; 72] {
+    let mut out = [0u8; 72];
+    put(&mut out, 0, &encode_message_header(HS_CERTIFICATE_VERIFY, 68));
+    put(&mut out, 4, &[0x08, 0x07, 0x00, 0x40]);
+    put(&mut out, 8, signature);
+    out
+}
+
+/// Appends `src` at `pos` and returns the new position.
+fn emit(out: &mut [u8], pos: usize, src: &[u8]) -> usize
+    requires { pos + length src.now ≤ length out.old }
+    ensures { (length out.new ≡ length out.old) × (result ≡ pos + length src.now) }
+{
+    put(out, pos, src);
+    pos + src.len()
+}
+
+fn emit_u16(out: &mut [u8], pos: usize, value: usize) -> usize
+    requires { (pos + 2 ≤ length out.old) × (value < 65536) }
+    ensures { (length out.new ≡ length out.old) × (result ≡ pos + 2) }
+{
+    emit(out, pos, &[(value / 256) as u8, (value % 256) as u8])
+}
+
+fn emit_u24(out: &mut [u8], pos: usize, value: usize) -> usize
+    requires { (pos + 3 ≤ length out.old) × (value < 16777216) }
+    ensures { (length out.new ≡ length out.old) × (result ≡ pos + 3) }
+{
+    emit(out, pos, &[(value / 65536) as u8, (value / 256 % 256) as u8, (value % 256) as u8])
+}
+
+/// Writes a ClientHello message and returns its length. With both groups offered, the two
+/// shares use the same X25519 key, as RFC 10024 allows.
+pub fn write_client_hello(
+    random: &[u8; 32],
+    session_id: &[u8; 32],
+    server_name: &[u8],
+    offer_hybrid: bool,
+    offer_x25519: bool,
+    mlkem_ek: &[u8; 1184],
+    x25519_pk: &[u8; 32],
+    out: &mut [u8],
+) -> usize
+    requires { (length server_name.now ≤ 255) × (1630 ≤ length out.old) }
+    ensures { (length out.new ≡ length out.old) × (4 ≤ result) × (result ≤ 1630) }
+{
+    let name_len = server_name.len();
+    let name_ext = if name_len == 0 { 0 } else { name_len + 9 };
+    let groups_len = if offer_hybrid && offer_x25519 { 4usize } else { 2 };
+    let shares_len = (if offer_hybrid { 1220usize } else { 0 }) + (if offer_x25519 { 36usize } else { 0 });
+    let exts_len = 7 + 8 + 6 + groups_len + name_ext + 6 + shares_len;
+
+    let mut p = emit(out, 0, &encode_message_header(HS_CLIENT_HELLO, 75 + exts_len));
+    p = emit(out, p, &[3, 3]);
+    p = emit(out, p, random);
+    p = emit(out, p, &[32]);
+    p = emit(out, p, session_id);
+    p = emit(out, p, &[0, 2, 0x13, 0x03, 1, 0]);
+    p = emit_u16(out, p, exts_len);
+    p = emit(out, p, &[0, 43, 0, 3, 2, 3, 4, 0, 13, 0, 4, 0, 2, 8, 7]);
+    p = emit(out, p, &[0, 10]);
+    p = emit_u16(out, p, groups_len + 2);
+    p = emit_u16(out, p, groups_len);
+    if offer_hybrid {
+        p = emit(out, p, &[0x11, 0xec]);
+    }
+    if offer_x25519 || !offer_hybrid {
+        p = emit(out, p, &[0x00, 0x1d]);
+    }
+    if name_len != 0 {
+        p = emit(out, p, &[0, 0]);
+        p = emit_u16(out, p, name_len + 5);
+        p = emit_u16(out, p, name_len + 3);
+        p = emit(out, p, &[0]);
+        p = emit_u16(out, p, name_len);
+        p = emit(out, p, server_name);
+    }
+    p = emit(out, p, &[0, 51]);
+    p = emit_u16(out, p, shares_len + 2);
+    p = emit_u16(out, p, shares_len);
+    if offer_hybrid {
+        p = emit(out, p, &[0x11, 0xec, 0x04, 0xc0]);
+        p = emit(out, p, mlkem_ek);
+        p = emit(out, p, x25519_pk);
+    }
+    if offer_x25519 {
+        p = emit(out, p, &[0x00, 0x1d, 0x00, 0x20]);
+        p = emit(out, p, x25519_pk);
+    }
+    p
+}
+
+/// Writes a ServerHello message and returns its length.
+pub fn write_server_hello(
+    random: &[u8; 32],
+    session_id: &[u8],
+    group: u16,
+    share: &[u8],
+    out: &mut [u8],
+) -> usize
+    requires {
+        (length session_id.now ≤ 32) × (length share.now ≤ 1120) × (1210 ≤ length out.old)
+    }
+    ensures { (length out.new ≡ length out.old) × (4 ≤ result) × (result ≤ 1210) }
+{
+    let sid_len = session_id.len();
+    let share_len = share.len();
+    let exts_len = 6 + 8 + share_len;
+    let mut p = emit(out, 0, &encode_message_header(HS_SERVER_HELLO, 40 + sid_len + exts_len));
+    p = emit(out, p, &[3, 3]);
+    p = emit(out, p, random);
+    p = emit(out, p, &[sid_len as u8]);
+    p = emit(out, p, session_id);
+    p = emit(out, p, &[0x13, 0x03, 0]);
+    p = emit_u16(out, p, exts_len);
+    p = emit(out, p, &[0, 43, 0, 2, 3, 4, 0, 51]);
+    p = emit_u16(out, p, share_len + 4);
+    p = emit_u16(out, p, group as usize);
+    p = emit_u16(out, p, share_len);
+    emit(out, p, share)
+}
+
+/// Writes a Certificate message with a leaf and, unless it is empty, an intermediate.
+pub fn write_certificate(leaf: &[u8], intermediate: &[u8], out: &mut [u8]) -> Result<usize, TlsError>
+    ensures out_len { length out.new ≡ length out.old }
+    ensures fits { elim result [ Ok n ↦ (4 ≤ n) × (n ≤ length out.new) × (n ≤ 16384) | Err _ ↦ ⊤ ] }
+{
+    let leaf_len = leaf.len();
+    let inter_len = intermediate.len();
+    if leaf_len == 0 || leaf_len > 8000 || inter_len > 8000 {
+        return Err(TlsError::InternalError);
+    }
+    let list_len = leaf_len + 5 + if inter_len == 0 { 0 } else { inter_len + 5 };
+    if out.len() < list_len + 8 {
+        return Err(TlsError::OutputTooSmall);
+    }
+    let mut p = emit(out, 0, &encode_message_header(HS_CERTIFICATE, list_len + 4));
+    p = emit(out, p, &[0]);
+    p = emit_u24(out, p, list_len);
+    p = emit_u24(out, p, leaf_len);
+    p = emit(out, p, leaf);
+    p = emit(out, p, &[0, 0]);
+    if inter_len != 0 {
+        p = emit_u24(out, p, inter_len);
+        p = emit(out, p, intermediate);
+        p = emit(out, p, &[0, 0]);
+    }
+    Ok(p)
+}
+
+/// The secret that enters the key schedule, 32 or 64 bytes long.
+pub struct SharedSecret {
+    pub bytes: [u8; 64],
+    pub len: usize,
+    ghost fits: { len ≤ 64 },
+}
+
+impl Drop for SharedSecret {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl SharedSecret {
+    pub fn wipe(&mut self)
+        ensures { specs.AllZero self.new.bytes }
+    {
+        zeroize(self.bytes.as_mut_slice());
+    }
+}
+
+/// X25519 with the all-zero check of RFC 8446 Section 7.4.2.
+pub fn x25519_shared(secret: &[u8; 32], peer: &[u8; 32]) -> Result<SharedSecret, TlsError> {
+    let (ok, mut dh) = diffie_hellman(secret, peer);
+    if !ok {
+        return Err(TlsError::IllegalParameter);
+    }
+    let mut bytes = [0u8; 64];
+    put(&mut bytes, 0, &dh);
+    zeroize_32(&mut dh);
+    Ok(SharedSecret { bytes, len: 32 })
+}
+
+/// RFC 10024 Section 4.3: the ML-KEM secret first, then the X25519 one.
+pub fn combine_hybrid(mlkem_secret: &[u8; 32], x25519_secret: &[u8; 32]) -> [u8; 64]
+    ensures { result ≡ mlkem_secret.now ++ x25519_secret.now }
+{
+    let mut bytes = [0u8; 64];
+    put(&mut bytes, 0, mlkem_secret);
+    put(&mut bytes, 32, x25519_secret);
+    bytes
+}
+
+/// The server's half of X25519MLKEM768. Fills in its share and returns the combined secret.
+pub fn hybrid_respond(
+    client_share: &[u8],
+    x25519_secret: &[u8; 32],
+    x25519_public: &[u8; 32],
+    mlkem_seed: &[u8; 32],
+    server_share: &mut [u8; 1120],
+) -> Result<SharedSecret, TlsError>
+    requires { length client_share.now ≡ 1216 }
+{
+    let mut ek = [0u8; 1184];
+    put(&mut ek, 0, &client_share[0..1184]);
+    let peer = read_32(client_share, 1184);
+    let (ok, mut dh) = diffie_hellman(x25519_secret, &peer);
+    if !ok {
+        return Err(TlsError::IllegalParameter);
+    }
+    let mut ct = [0u8; 1088];
+    let mut kem = [0u8; 32];
+    if !encaps_internal(&ek, mlkem_seed, &mut ct, &mut kem) {
+        zeroize_32(&mut dh);
+        return Err(TlsError::IllegalParameter);
+    }
+    put(server_share, 0, &ct);
+    put(server_share, 1088, x25519_public);
+    let bytes = combine_hybrid(&kem, &dh);
+    zeroize_32(&mut kem);
+    zeroize_32(&mut dh);
+    Ok(SharedSecret { bytes, len: 64 })
+}
+
+/// The client's half of X25519MLKEM768.
+pub fn hybrid_finish(
+    server_share: &[u8],
+    x25519_secret: &[u8; 32],
+    mlkem_dk: &[u8; 2400],
+) -> Result<SharedSecret, TlsError>
+    requires { length server_share.now ≡ 1120 }
+{
+    let mut ct = [0u8; 1088];
+    put(&mut ct, 0, &server_share[0..1088]);
+    let peer = read_32(server_share, 1088);
+    let (ok, mut dh) = diffie_hellman(x25519_secret, &peer);
+    if !ok {
+        return Err(TlsError::IllegalParameter);
+    }
+    let mut kem = decaps_internal(mlkem_dk, &ct);
+    let bytes = combine_hybrid(&kem, &dh);
+    zeroize_32(&mut kem);
+    zeroize_32(&mut dh);
+    Ok(SharedSecret { bytes, len: 64 })
+}
+
+#[cfg(test)]
+const RANDOM: [u8; 32] = [7u8; 32];
+
+#[test]
+#[partial]
+fn test_client_hello_round_trip() {
+    let ek = [5u8; 1184];
+    let pk = [6u8; 32];
+    let sid = [8u8; 32];
+    let mut out = [0u8; 1630];
+    let offers = [(true, false), (false, true), (true, true)];
+    let mut i = 0;
+    while i < 3 {
+        let (hybrid, classical) = offers[i];
+        let n = write_client_hello(&RANDOM, &sid, b"example.com", hybrid, classical, &ek, &pk, &mut out);
+        let (kind, len) = decode_message_header(&[out[0], out[1], out[2], out[3]]);
+        assert!(kind == HS_CLIENT_HELLO);
+        assert!(len + 4 == n);
+        let body = &out[4..n];
+        match parse_client_hello(body) {
+            Ok(h) => {
+                assert!(h.random == RANDOM);
+                assert!(h.session_id == sid);
+                assert!(h.session_id_len == 32);
+                assert!(h.has_server_name);
+                assert!(body[h.server_name.start..h.server_name.end] == b"example.com"[..]);
+                assert!(h.has_hybrid_share == hybrid);
+                assert!(h.has_x25519_share == classical);
+                if hybrid {
+                    assert!(body[h.hybrid_at..h.hybrid_at + 1184] == ek[..]);
+                    assert!(read_32(body, h.hybrid_at + 1184) == pk);
+                }
+                if classical {
+                    assert!(read_32(body, h.x25519_at) == pk);
+                }
+                let want = if hybrid { GROUP_X25519MLKEM768 } else { GROUP_X25519 };
+                assert!(select_group(&h, true, true) == Ok(want));
+            }
+            Err(_) => assert!(false),
+        }
+        // Every proper prefix is refused.
+        let mut cut = 0;
+        while cut < body.len() {
+            assert!(parse_client_hello(&body[0..cut]).is_err());
+            cut += 1;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+#[partial]
+fn classical_hello(out: &mut [u8; 1630]) -> usize
+    ensures { (4 ≤ result) × (result ≤ 1630) }
+{
+    write_client_hello(&RANDOM, &RANDOM, b"", false, true, &[0u8; 1184], &RANDOM, out)
+}
+
+#[test]
+#[partial]
+fn test_client_hello_rejects() {
+    // Body layout: version 0, random 2, session id 34, suites 67, compression 71, extensions 73.
+    let mut out = [0u8; 1630];
+    let n = classical_hello(&mut out);
+    out[4 + 81] = 3;
+    assert!(parse_client_hello(&out[4..n]).err() == Some(TlsError::ProtocolVersion));
+    let n = classical_hello(&mut out);
+    out[4 + 70] = 1;
+    assert!(parse_client_hello(&out[4..n]).err() == Some(TlsError::HandshakeFailure));
+    let n = classical_hello(&mut out);
+    out[4 + 72] = 1;
+    assert!(parse_client_hello(&out[4..n]).err() == Some(TlsError::IllegalParameter));
+    // signature_algorithms becomes a second supported_versions.
+    let n = classical_hello(&mut out);
+    out[4 + 83] = 43;
+    assert!(parse_client_hello(&out[4..n]).err() == Some(TlsError::IllegalParameter));
+}
+
+#[test]
+#[partial]
+fn test_server_hello() {
+    let share = [9u8; 1120];
+    let sid = [8u8; 32];
+    let mut out = [0u8; 1210];
+    let n = write_server_hello(&RANDOM, &sid, GROUP_X25519MLKEM768, &share, &mut out);
+    match parse_server_hello(&out[4..n], &sid, true, false) {
+        Ok(h) => {
+            assert!(h.group == GROUP_X25519MLKEM768);
+            assert!(h.share.end - h.share.start == 1120);
+        }
+        Err(_) => assert!(false),
+    }
+    assert!(parse_server_hello(&out[4..n], &sid, false, true).err() == Some(TlsError::IllegalParameter));
+    assert!(parse_server_hello(&out[4..n], &RANDOM, true, true).err() == Some(TlsError::IllegalParameter));
+    // The wrong share length for the group.
+    let n = write_server_hello(&RANDOM, &sid, GROUP_X25519, &share, &mut out);
+    assert!(parse_server_hello(&out[4..n], &sid, true, true).err() == Some(TlsError::IllegalParameter));
+    let n = write_server_hello(&HELLO_RETRY_RANDOM, &sid, GROUP_X25519, &RANDOM, &mut out);
+    assert!(parse_server_hello(&out[4..n], &sid, true, true).err() == Some(TlsError::HandshakeFailure));
+}
+
+#[test]
+#[partial]
+fn test_downgrade_sentinels() {
+    let sid = [8u8; 32];
+    let mut out = [0u8; 1210];
+    let mut random = RANDOM;
+    put(&mut random, 24, b"DOWNGRD\x01");
+    let mut last: u8 = 0;
+    while last < 3 {
+        random[31] = last;
+        assert!(is_downgrade(&random) == (last < 2));
+        let n = write_server_hello(&random, &sid, GROUP_X25519, &RANDOM, &mut out);
+        assert!(parse_server_hello(&out[4..n], &sid, true, true).is_err() == (last < 2));
+        last += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn test_small_messages() {
+    let mut out = [0u8; 64];
+    match write_certificate(b"leaf", b"inter", &mut out) {
+        Ok(n) => match parse_certificate_message(&out[4..n]) {
+            Ok(c) => {
+                assert!(c.count == 2);
+                assert!(out[4 + c.leaf.start..4 + c.leaf.end] == b"leaf"[..]);
+                assert!(out[4 + c.second.start..4 + c.second.end] == b"inter"[..]);
+            }
+            Err(_) => assert!(false),
+        },
+        Err(_) => assert!(false),
+    }
+    assert!(parse_encrypted_extensions(&EMPTY_ENCRYPTED_EXTENSIONS[4..6]).is_ok());
+    assert!(parse_encrypted_extensions(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 0]).err() == Some(TlsError::IllegalParameter));
+    assert!(parse_encrypted_extensions(&[0, 4, 0, 16, 0, 0]).err() == Some(TlsError::UnsupportedExtension));
+    assert!(parse_key_update(&encode_key_update(true)[4..5]) == Ok(true));
+    assert!(parse_key_update(&encode_key_update(false)[4..5]) == Ok(false));
+    assert!(parse_key_update(&[2]).is_err());
+    assert!(parse_finished(&encode_finished(&RANDOM)[4..36]) == Ok(RANDOM));
+    let signature = [3u8; 64];
+    assert!(parse_certificate_verify(&encode_certificate_verify(&signature)[4..72]) == Ok(signature));
+    assert!(parse_alert(&encode_alert(2, 40)) == Ok((2, 40)));
+    assert!(parse_alert(&[2]).is_err());
+}
+
+#[test]
+#[partial]
+fn test_hybrid_agreement() {
+    let mut ek = [0u8; 1184];
+    let mut dk = [0u8; 2400];
+    crypto_mlkem::keygen_internal(&[1u8; 32], &[2u8; 32], &mut ek, &mut dk);
+    let client = [3u8; 32];
+    let server = [4u8; 32];
+    let mut share = [0u8; 1216];
+    put(&mut share, 0, &ek);
+    put(&mut share, 1184, &crypto_x25519::public_key(&client));
+    let mut reply = [0u8; 1120];
+    let ours = hybrid_respond(&share, &server, &crypto_x25519::public_key(&server), &[5u8; 32], &mut reply);
+    match (ours, hybrid_finish(&reply, &client, &dk)) {
+        (Ok(a), Ok(b)) => {
+            assert!(a.len == 64);
+            assert!(a.bytes == b.bytes);
+        }
+        _ => assert!(false),
+    }
+    // An encapsulation key with an unreduced coefficient fails the FIPS 203 check.
+    share[0] = 0xff;
+    share[1] = 0xff;
+    assert!(hybrid_respond(&share, &server, &server, &[5u8; 32], &mut reply).is_err());
+}

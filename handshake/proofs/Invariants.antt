@@ -1,0 +1,67 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tls_handshake.crate.given use
+    contains_code-given, impl-SeenExtensions-insert-given, parse_certificate_message-given,
+    parse_client_hello-given, parse_encrypted_extensions-given, parse_server_hello-given,
+    read_client_shares-given
+from Rattle.tls_handshake.specs use HelloSpans, ValidSpan
+from native.List use get_or, length
+from std.Bool use true
+from std.Path use ◌≡◌
+
+abbrev pub impl-SeenExtensions-insert {𝓁} : impl-SeenExtensions-insert-given {𝓁, _}
+impl-SeenExtensions-insert = record {
+  scan = λ now.
+      (now.i ≤ now.self.old.count)
+      × ((k : ℕ) → k < now.i → ¬ (get_or now.self.old.ids k 0 ≡ now.args.id));
+  scan-measure = λ now. now.self.count - now.i;
+}
+
+abbrev pub contains_code {𝓁} : contains_code-given {𝓁, _}
+contains_code = record {
+  codes = λ now. (now.args.start ≤ now.pos) × (now.pos ≤ now.args.end);
+  codes-measure = λ now. now.args.end - now.pos;
+}
+
+abbrev pub read_client_shares {𝓁} : read_client_shares-given {𝓁, _}
+read_client_shares = record {
+  shares = λ now.
+      (now.list.start ≤ now.pos) × (now.pos ≤ now.list.end)
+      × (now.shares.has_x25519 ≡ true → now.shares.x25519_at + 32 ≤ length now.args.buf.now)
+      × (now.shares.has_hybrid ≡ true → now.shares.hybrid_at + 1216 ≤ length now.args.buf.now);
+  shares-measure = λ now. now.list.end - now.pos;
+}
+
+abbrev pub parse_client_hello {𝓁} : parse_client_hello-given {𝓁, _}
+parse_client_hello = record {
+  walk = λ now.
+      (now.pos ≤ now.end)
+      × HelloSpans (length now.args.body.now) now.hello.session_id_len now.hello.server_name.start
+          now.hello.server_name.end now.hello.has_x25519_share now.hello.x25519_at
+          now.hello.has_hybrid_share now.hello.hybrid_at;
+  walk-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub parse_server_hello {𝓁} : parse_server_hello-given {𝓁, _}
+parse_server_hello = record {
+  walk = λ now. (now.pos ≤ now.end) × ValidSpan now.share.start now.share.end (length now.args.body.now);
+  walk-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub parse_encrypted_extensions {𝓁} : parse_encrypted_extensions-given {𝓁, _}
+parse_encrypted_extensions = record {
+  walk = λ now. now.pos ≤ now.end;
+  walk-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub parse_certificate_message {𝓁} : parse_certificate_message-given {𝓁, _}
+parse_certificate_message = record {
+  certs = λ now.
+      (now.pos ≤ now.end) × (now.chain.count ≤ 3)
+      × ValidSpan now.chain.leaf.start now.chain.leaf.end (length now.args.body.now)
+      × ValidSpan now.chain.second.start now.chain.second.end (length now.args.body.now)
+      × ValidSpan now.chain.third.start now.chain.third.end (length now.args.body.now);
+  certs-measure = λ now. now.end - now.pos;
+}
